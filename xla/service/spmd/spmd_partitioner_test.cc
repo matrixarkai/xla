@@ -14930,7 +14930,8 @@ ENTRY entry {
     sharding={devices=[1,1,2]1,0}
 }
 )hlo";
-  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(hlo, /*num_devices=*/2));
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo, /*num_devices=*/2));
   const auto* entry = module->entry_computation();
   EXPECT_THAT(entry->root_instruction(),
               AllOf(op::CollectivePermute(), op::Shape("c64[1,1,8]")));
