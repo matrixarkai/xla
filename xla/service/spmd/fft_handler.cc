@@ -426,7 +426,7 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   int64_t input_length = hlo->operand(0)->shape().dimensions().back();
   int64_t fft_length = hlo->fft_length().back();
   if (input_length == 0 || input_length != fft_length ||
-      !hlo->operand(0)->shape().IsStatic()) {
+      hlo->operand(0)->shape().is_dynamic()) {
     return fallback_to_replicated(
         "the input length does not match the FFT length");
   }
