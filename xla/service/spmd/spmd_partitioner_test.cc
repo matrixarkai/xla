@@ -14921,6 +14921,32 @@ ENTRY entry {
                     op::Shape("c64[1,1,3]")));
 }
 
+TEST_P(SpmdPartitioningTest, FftPermutedTilesStaySharded) {
+  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(R"hlo(
+HloModule module
+ENTRY entry {
+  input = c64[1,1,16] parameter(0), sharding={devices=[1,1,2]1,0}
+  ROOT fft = c64[1,1,16] fft(input), fft_type=FFT, fft_length={16},
+    sharding={devices=[1,1,2]1,0}
+}
+)hlo", /*num_devices=*/2));
+  const auto* entry = module->entry_computation();
+  EXPECT_THAT(entry->root_instruction(),
+              AllOf(op::CollectivePermute(), op::Shape("c64[1,1,8]")));
+  std::vector<int64_t> fft_lengths;
+  int all_to_alls = 0;
+  for (const auto* instruction : entry->instructions()) {
+    if (instruction->opcode() == HloOpcode::kFft) {
+      fft_lengths.push_back(instruction->fft_length().back());
+    }
+    if (instruction->opcode() == HloOpcode::kAllToAll) {
+      ++all_to_alls;
+    }
+  }
+  EXPECT_THAT(fft_lengths, ::testing::UnorderedElementsAre(8, 2));
+  EXPECT_GE(all_to_alls, 1);
+}
+
 TEST_P(SpmdPartitioningTest, FftBatchDimension) {
   absl::string_view hlo_string = R"(
 HloModule module

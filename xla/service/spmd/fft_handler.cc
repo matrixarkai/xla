@@ -452,13 +452,16 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   tile_sharding.EachTile([&](absl::Span<const int64_t> indices, int64_t device) {
     canonical_order &= indices[rank - 1] == device;
   });
-  if (!canonical_order) {
-    return fallback_to_replicated("FFT tiles are not in partition order");
-  }
+  // The FFT twiddle factors and communication schedule use logical tile
+  // indices. Move permuted shards into that order for the transform and back
+  // afterward, keeping only one shard per partition throughout.
+  const HloSharding ordered_sharding =
+      canonical_order ? hlo->sharding()
+                      : HloSharding::IotaTile(tile_sharding.dimensions());
 
   auto partitioned_input =
       GetPartitionedHlo(hlo->operand(0))
-          .Reshard(hlo->sharding())
+          .Reshard(ordered_sharding)
           .PadWithValue(CreateR0WithType(hlo->shape().element_type(), 0, &b_));
 
   // 1.a. Use right halo exchange to shuffle data first and slice with
@@ -471,7 +474,7 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   // Zeros paddings append zeros to the end of the full data.
   auto result = partitioned_input.hlo();
   auto padded_hlo = PadEachPartitionWithHaloExchange(
-      partitioned_input.hlo(), num_partitions_, hlo->sharding(),
+      partitioned_input.hlo(), num_partitions_, ordered_sharding,
       partitioned_input.state().collective_ops_creator,
       partitioned_input.state().next_channel_id,
       partitioned_input.state().partition_id, partitioned_input.state().b);
@@ -525,13 +528,21 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
         partitioned_input.state().next_channel_id, partitioned_input.state().b);
   } else {
     result = GetFinalFftUsingCollectivePermute(
-        result, hlo->sharding(), partitioned_input.state().collective_ops_creator,
+        result, ordered_sharding,
+        partitioned_input.state().collective_ops_creator,
         num_partitions_, partitioned_input.state().partition_id,
         partitioned_input.state().next_channel_id, module_, hlo->fft_type(),
         partitioned_input.state().b);
   }
 
-  SetPartitionedHlo(hlo, result);
+  if (canonical_order) {
+    SetPartitionedHlo(hlo, result);
+  } else {
+    result->set_sharding(ordered_sharding);
+    auto ordered_result =
+        PartitionedHlo(result, hlo->shape(), partitioned_input.state());
+    SetPartitionedHlo(hlo, ordered_result.Reshard(hlo->sharding()).hlo());
+  }
   return absl::OkStatus();
 }
 
