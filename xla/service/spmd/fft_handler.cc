@@ -529,8 +529,8 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   } else {
     result = GetFinalFftUsingCollectivePermute(
         result, ordered_sharding,
-        partitioned_input.state().collective_ops_creator,
-        num_partitions_, partitioned_input.state().partition_id,
+        partitioned_input.state().collective_ops_creator, num_partitions_,
+        partitioned_input.state().partition_id,
         partitioned_input.state().next_channel_id, module_, hlo->fft_type(),
         partitioned_input.state().b);
   }

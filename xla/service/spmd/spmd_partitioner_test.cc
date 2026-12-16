@@ -14922,14 +14922,15 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest, FftPermutedTilesStaySharded) {
-  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(R"hlo(
+  constexpr absl::string_view hlo = R"hlo(
 HloModule module
 ENTRY entry {
   input = c64[1,1,16] parameter(0), sharding={devices=[1,1,2]1,0}
   ROOT fft = c64[1,1,16] fft(input), fft_type=FFT, fft_length={16},
     sharding={devices=[1,1,2]1,0}
 }
-)hlo", /*num_devices=*/2));
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(hlo, /*num_devices=*/2));
   const auto* entry = module->entry_computation();
   EXPECT_THAT(entry->root_instruction(),
               AllOf(op::CollectivePermute(), op::Shape("c64[1,1,8]")));
