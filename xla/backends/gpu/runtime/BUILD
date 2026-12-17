@@ -2461,6 +2461,30 @@ xla_test(
 )
 
 cc_library(
+    name = "ragged_all_to_all_transfer_plan",
+    srcs = ["ragged_all_to_all_transfer_plan.cc"],
+    hdrs = ["ragged_all_to_all_transfer_plan.h"],
+    deps = [
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "ragged_all_to_all_transfer_plan_test",
+    srcs = ["ragged_all_to_all_transfer_plan_test.cc"],
+    deps = [
+        ":ragged_all_to_all_transfer_plan",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "ragged_all_to_all_thunk",
     srcs = ["ragged_all_to_all_thunk.cc"],
     hdrs = ["ragged_all_to_all_thunk.h"],
@@ -2476,6 +2500,7 @@ cc_library(
         ":multi_gpu_barrier",
         ":per_device_state",
         ":ragged_all_to_all",
+        ":ragged_all_to_all_transfer_plan",
         ":thunk",
         ":thunk_proto_cc",
         "//xla:future",
