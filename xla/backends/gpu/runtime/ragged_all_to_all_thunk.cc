@@ -144,6 +144,7 @@ RaggedAllToAllCostWeights RaggedAllToAllComputeCostWeights(
 // RaggedAllToAll has 4 operands with ragged tensor metadata: input_offsets,
 // send_sizes, output_offsets, and recv_sizes.
 constexpr int64_t kNumRaggedMetadataOperands = 4;
+constexpr int64_t kOutputOffsetsOperand = 4;
 
 struct RaggedAllToAllCommandState : CommandState {
   struct RecordedNodes {
@@ -251,12 +252,16 @@ RaggedAllToAllConfig GetRaggedAllToAllConfig(
 // memory.
 absl::Status LoadRaggedTensorMetadata(
     se::Stream& stream, absl::Span<DeviceBufferPair const> buffers,
+    const se::DeviceAddressBase& output_offsets_buffer,
     int64_t num_total_updates,
     absl::Span<int64_t* const> ragged_metadata_allocs) {
   const uint64_t metadata_bytes =
       static_cast<uint64_t>(num_total_updates) * sizeof(int64_t);
   for (int64_t i = 0; i < kNumRaggedMetadataOperands; ++i) {
-    const se::DeviceAddressBase& metadata_buffer = buffers[i + 2].source_buffer;
+    const int64_t operand = i + 2;
+    const se::DeviceAddressBase& metadata_buffer =
+        operand == kOutputOffsetsOperand ? output_offsets_buffer
+                                         : buffers[operand].source_buffer;
     TF_RET_CHECK(metadata_buffer.size() >= metadata_bytes)
         << "RaggedAllToAll metadata buffer " << i << " has "
         << metadata_buffer.size() << " bytes, expected at least "
@@ -275,36 +280,30 @@ absl::Status LoadRaggedTensorMetadata(
   return absl::OkStatus();
 }
 
-// Runs AllToAll on a buffer that contains ragged tensor metadata.
-absl::Status RunAllToAllOnIndexBuffer(
-    const se::DeviceAddressBase& source_buffer, int64_t num_updates_per_replica,
+// Enqueues the output-offset exchange. The following device-to-host copies
+// run on the same stream and wait for both the exchange and the copies.
+absl::Status EnqueueAllToAllOnIndexBuffer(
+    const se::DeviceAddressBase& source_buffer, int64_t num_ranks,
+    int64_t num_updates_per_replica,
     const se::DeviceAddressBase& destination_buffer, PrimitiveType element_type,
-    se::Stream& stream, Communicator& comm) {
-  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());
-  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
-
-  Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-    for (int peer = 0; peer < num_ranks; ++peer) {
-      int64_t offset = peer * num_updates_per_replica;
-      se::DeviceAddressBase send_slice =
-          GpuCollectives::Slice(source_buffer, element_type, offset,
-                                /*count=*/num_updates_per_replica);
-      se::DeviceAddressBase recv_slice =
-          GpuCollectives::Slice(destination_buffer, element_type, offset,
-                                /*count=*/num_updates_per_replica);
-      ABSL_RETURN_IF_ERROR(
-          gpu_comm->LaunchSend(send_slice, element_type,
-                               /*count=*/num_updates_per_replica, RankId(peer),
-                               GpuCollectives::On(stream)));
-      ABSL_RETURN_IF_ERROR(
-          gpu_comm->LaunchRecv(recv_slice, element_type,
-                               /*count=*/num_updates_per_replica, RankId(peer),
-                               GpuCollectives::On(stream)));
-    }
-    return absl::OkStatus();
+    se::Stream& stream, GpuCommunicator& comm) {
+  absl::InlinedVector<se::DeviceAddressBase, 4> send_buffers;
+  absl::InlinedVector<se::DeviceAddressBase, 4> recv_buffers;
+  send_buffers.reserve(num_ranks);
+  recv_buffers.reserve(num_ranks);
+  for (int64_t peer = 0; peer < num_ranks; ++peer) {
+    const int64_t offset = peer * num_updates_per_replica;
+    send_buffers.push_back(GpuCollectives::Slice(
+        source_buffer, element_type, offset, num_updates_per_replica));
+    recv_buffers.push_back(GpuCollectives::Slice(
+        destination_buffer, element_type, offset, num_updates_per_replica));
+  }
+  Future<> future = comm.GroupExecute([&]() {
+    return comm.LaunchAllToAll(
+        std::move(send_buffers), std::move(recv_buffers), element_type,
+        num_updates_per_replica, GpuCollectives::On(stream), /*is_rma=*/false);
   });
-  ABSL_RETURN_IF_ERROR(future.Await());
-  return stream.BlockHostUntilDone();
+  return future.Await();
 }
 
 // Helper to launch the MultiGpuBarrierKernel.
@@ -451,7 +450,7 @@ absl::Status CheckRaggedAllToAllBounds(
 //    destination offsets will be written.
 absl::Status RunNcclFallbackRaggedAllToAll(
     int64_t ragged_row_element_size, int64_t num_total_updates,
-    const std::vector<DeviceBufferPair>& original_buffers, se::Stream& stream,
+    absl::Span<const DeviceBufferPair> buffers, se::Stream& stream,
     Communicator& comm, absl::Span<int64_t* const> ragged_metadata_allocs,
     const se::DeviceAddressBase& output_offsets_device_buffer,
     CollectiveThunk::CollectivesMode collectives_mode,
@@ -465,30 +464,35 @@ absl::Status RunNcclFallbackRaggedAllToAll(
 
   auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
 
-  std::vector<DeviceBufferPair> buffers = original_buffers;
-
-  int64_t num_updates_per_replica = num_total_updates / num_ranks;
+  TF_RET_CHECK(num_ranks > 0 && num_total_updates % num_ranks == 0)
+      << "RaggedAllToAll requires the same number of updates per rank";
+  const int64_t num_updates_per_replica = num_total_updates / num_ranks;
+  if (num_updates_per_replica == 0) {
+    return absl::OkStatus();
+  }
 
   bool use_put_path =
       collectives_mode == DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY &&
       output_symmetric_memory != nullptr;
 
+  const DeviceBufferPair& output_offsets_pair = buffers[kOutputOffsetsOperand];
+  se::DeviceAddressBase output_offsets_buffer = output_offsets_pair.source_buffer;
   if (!use_put_path) {
     // `output_offsets` of the RaggedAllToAll instruction are sharded in a way,
     // that `output_offset[i]` is an offset in the i-th peer output buffer. To
     // make it work for NCCL model with send/recv, we need to know offsets in
     // the local output buffer. To get the correct offsets we perform an
     // AllToAll on the output_offsets buffer.
-    DeviceBufferPair& output_offsets_buffer_pair = buffers[4];
-    ABSL_RETURN_IF_ERROR(RunAllToAllOnIndexBuffer(
-        output_offsets_buffer_pair.source_buffer, num_updates_per_replica,
-        output_offsets_device_buffer, output_offsets_buffer_pair.element_type,
-        stream, comm));
-    output_offsets_buffer_pair.source_buffer = output_offsets_device_buffer;
+    ABSL_RETURN_IF_ERROR(EnqueueAllToAllOnIndexBuffer(
+        output_offsets_buffer, num_ranks, num_updates_per_replica,
+        output_offsets_device_buffer, output_offsets_pair.element_type, stream,
+        *gpu_comm));
+    output_offsets_buffer = output_offsets_device_buffer;
   }
 
   ABSL_RETURN_IF_ERROR(LoadRaggedTensorMetadata(
-      stream, buffers, num_total_updates, ragged_metadata_allocs));
+      stream, buffers, output_offsets_buffer, num_total_updates,
+      ragged_metadata_allocs));
 
   const int64_t* input_offsets = ragged_metadata_allocs[0];
   const int64_t* send_sizes = ragged_metadata_allocs[1];

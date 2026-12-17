@@ -380,6 +380,59 @@ TEST_P(RaggedAllToAllTest, RaggedAllToAll_2GPUs) {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected_outputs_[1], results[1]));
 }
 
+TEST_P(RaggedAllToAllTest, NcclFallbackExchangesOutputOffsetsAcrossThreeRanks) {
+  const auto impl_type = std::get<1>(GetParam());
+  const auto mode = std::get<2>(GetParam());
+  if (impl_type != RaggedAllToAllImplType::kNcclFallback ||
+      mode != DebugOptions::COLLECTIVES_PRIVATE_MEMORY) {
+    GTEST_SKIP() << "Tests the NCCL send/receive fallback.";
+  }
+
+  constexpr int64_t kNumReplicas = 3;
+  if (device_count() < kNumReplicas) {
+    GTEST_SKIP() << "Requires three GPUs.";
+  }
+
+  constexpr absl::string_view kModule = R"(
+    HloModule module, num_partitions=1
+
+    ENTRY entry {
+      input = f32[3] parameter(0)
+      output = f32[3] parameter(1)
+      input_offsets = s32[3] parameter(2)
+      send_sizes = s32[3] parameter(3)
+      output_offsets = s32[3] parameter(4)
+      recv_sizes = s32[3] parameter(5)
+      ROOT ra2a = f32[3] ragged-all-to-all(input, output, input_offsets,
+          send_sizes, output_offsets, recv_sizes), replica_groups={{0,1,2}}
+    })";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(
+                       kModule, GetModuleConfigForTest(kNumReplicas)));
+
+  output_init_ = LiteralUtil::CreateR1<float>({-1, -1, -1});
+  for (int rank = 0; rank < kNumReplicas; ++rank) {
+    const float base = 10 * rank;
+    inputs_.push_back(LiteralUtil::CreateR1<float>({base, base + 1, base + 2}));
+    input_offsets_.push_back(LiteralUtil::CreateR1<int32_t>({0, 1, 2}));
+    input_sizes_.push_back(LiteralUtil::CreateR1<int32_t>({1, 1, 1}));
+    output_offsets_.push_back(LiteralUtil::CreateR1<int32_t>(
+        {rank, (rank + 1) % 3, (rank + 2) % 3}));
+    output_sizes_.push_back(LiteralUtil::CreateR1<int32_t>({1, 1, 1}));
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      ExecutionResult result,
+      ExecuteReplicated(std::move(module), GetInputLiteralPtrs()));
+  ASSERT_EQ(result.results.size(), kNumReplicas);
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<float>({0, 10, 20}), result.results[0]));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<float>({21, 1, 11}), result.results[1]));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<float>({12, 22, 2}), result.results[2]));
+}
+
 TEST_P(RaggedAllToAllTest, RaggedAllToAll_SeveralOps_2GPUs) {
   // TODO(patrios): Make this a loop.
   absl::string_view kModuleReplicatedStr = R"(
