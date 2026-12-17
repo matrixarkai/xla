@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/multi_gpu_barrier.h"
 #include "xla/backends/gpu/runtime/ragged_all_to_all.h"
+#include "xla/backends/gpu/runtime/ragged_all_to_all_transfer_plan.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/transforms/collectives/collective_ops_utils.h"
@@ -561,44 +562,40 @@ absl::Status RunNcclFallbackRaggedAllToAll(
   XLA_VLOG_DEVICE(3, device_ordinal)
       << "RunFallbackNcclRaggedAllToAll: using Send/Recv path";
 
+  const PrimitiveType element_type = buffers[0].element_type;
+  const size_t element_bytes = ShapeUtil::ByteSizeOfPrimitiveType(element_type);
+  const se::DeviceAddressBase input_buffer = buffers[0].source_buffer;
+  const se::DeviceAddressBase output_buffer = buffers[1].destination_buffer;
+  ABSL_ASSIGN_OR_RETURN(
+      RaggedPayloadPlan plan,
+      BuildRaggedPayloadPlan(
+          num_ranks, ragged_row_element_size,
+          input_buffer.size() / element_bytes,
+          output_buffer.size() / element_bytes,
+          absl::MakeConstSpan(input_offsets, num_total_updates),
+          absl::MakeConstSpan(send_sizes, num_total_updates),
+          absl::MakeConstSpan(output_offsets, num_total_updates),
+          absl::MakeConstSpan(recv_sizes, num_total_updates)));
+  if (plan.empty()) {
+    return absl::OkStatus();
+  }
+
   Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-    PrimitiveType element_type = buffers[0].element_type;
-
-    se::DeviceAddressBase input_buffer = buffers[0].source_buffer;
-    se::DeviceAddressBase output_buffer = buffers[1].destination_buffer;
-
-    for (int64_t i = 0; i < num_updates_per_replica; ++i) {
-      for (int peer = 0; peer < num_ranks; ++peer) {
-        int64_t idx = peer * num_updates_per_replica + i;
-
-        // Send and receive refer to different slots. Skip each zero-size
-        // operation independently: NCCL pays ~12 us per LaunchSend/LaunchRecv
-        // even at count=0, causing O(n_devices) cost for sparse neighbor
-        // patterns (issue #46982).
-        if (send_sizes[idx] != 0) {
-          se::DeviceAddressBase send_slice = GpuCollectives::Slice(
-              input_buffer, element_type,
-              input_offsets[idx] * ragged_row_element_size,
-              send_sizes[idx] * ragged_row_element_size);
-          ABSL_RETURN_IF_ERROR(
-              gpu_comm->LaunchSend(send_slice, element_type,
-                                   send_sizes[idx] * ragged_row_element_size,
-                                   RankId(peer), GpuCollectives::On(stream)));
-        }
-
-        if (recv_sizes[idx] != 0) {
-          se::DeviceAddressBase recv_slice = GpuCollectives::Slice(
-              output_buffer, element_type,
-              output_offsets[idx] * ragged_row_element_size,
-              recv_sizes[idx] * ragged_row_element_size);
-          ABSL_RETURN_IF_ERROR(
-              gpu_comm->LaunchRecv(recv_slice, element_type,
-                                   recv_sizes[idx] * ragged_row_element_size,
-                                   RankId(peer), GpuCollectives::On(stream)));
-        }
+    for (const RaggedPayloadTransfer& transfer : plan) {
+      if (transfer.kind == RaggedPayloadTransfer::Kind::kSend) {
+        auto slice = GpuCollectives::Slice(input_buffer, element_type,
+                                           transfer.offset, transfer.count);
+        ABSL_RETURN_IF_ERROR(gpu_comm->LaunchSend(
+            slice, element_type, transfer.count, RankId(transfer.peer),
+            GpuCollectives::On(stream)));
+      } else {
+        auto slice = GpuCollectives::Slice(output_buffer, element_type,
+                                           transfer.offset, transfer.count);
+        ABSL_RETURN_IF_ERROR(gpu_comm->LaunchRecv(
+            slice, element_type, transfer.count, RankId(transfer.peer),
+            GpuCollectives::On(stream)));
       }
     }
-
     return absl::OkStatus();
   });
   return future.Await();
