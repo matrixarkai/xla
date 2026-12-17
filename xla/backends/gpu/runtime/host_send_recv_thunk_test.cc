@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -74,6 +75,54 @@ TEST(HostSendRecvAsyncEventsTest, EmplaceAndExtractAcrossDevices) {
   ASSERT_OK_AND_ASSIGN(auto extracted1,
                        events.Extract(&executor1, /*channel_id=*/42));
   EXPECT_EQ(extracted1.GetAsyncValue(), event1.GetAsyncValue());
+}
+
+TEST(HostSendRecvAsyncEventsTest, KeepsConcurrentExecutionsSeparate) {
+  se::MockStreamExecutor executor;
+  HostSendRecvAsyncEvents events;
+  events.RegisterThunk(ThunkId{21});
+  events.RegisterThunk(ThunkId{22});
+  Thunk::ExecutionScopedState first;
+  Thunk::ExecutionScopedState second;
+  constexpr int64_t kChannel = (int64_t{1} << 32) + 9;
+  auto first_event =
+      tsl::MakeUnconstructedAsyncValueRef<std::unique_ptr<se::Event>>();
+  auto second_event =
+      tsl::MakeUnconstructedAsyncValueRef<std::unique_ptr<se::Event>>();
+
+  ASSERT_OK(events.Emplace(&executor, kChannel, first_event, &first));
+  ASSERT_OK(events.Emplace(&executor, kChannel, second_event, &second));
+  EXPECT_THAT(events.Emplace(&executor, kChannel, second_event, &first),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("already exists")));
+
+  ASSERT_OK_AND_ASSIGN(auto done_second,
+                       events.Extract(&executor, kChannel, &second));
+  EXPECT_EQ(done_second.GetAsyncValue(), second_event.GetAsyncValue());
+  EXPECT_THAT(events.Extract(&executor, kChannel, &second),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("not found")));
+  ASSERT_OK_AND_ASSIGN(auto done_first,
+                       events.Extract(&executor, kChannel, &first));
+  EXPECT_EQ(done_first.GetAsyncValue(), first_event.GetAsyncValue());
+}
+
+TEST(HostSendRecvAsyncEventsTest, AbandonedExecutionDoesNotBlockNextRun) {
+  se::MockStreamExecutor executor;
+  HostSendRecvAsyncEvents events;
+  events.RegisterThunk(ThunkId{73});
+  constexpr int64_t kChannel = 4;
+  {
+    Thunk::ExecutionScopedState failed;
+    auto event =
+      tsl::MakeUnconstructedAsyncValueRef<std::unique_ptr<se::Event>>();
+    ASSERT_OK(events.Emplace(&executor, kChannel, std::move(event), &failed));
+  }
+
+  Thunk::ExecutionScopedState next;
+  auto event =
+      tsl::MakeUnconstructedAsyncValueRef<std::unique_ptr<se::Event>>();
+  ASSERT_OK(events.Emplace(&executor, kChannel, event, &next));
+  ASSERT_OK_AND_ASSIGN(auto done, events.Extract(&executor, kChannel, &next));
+  EXPECT_EQ(done.GetAsyncValue(), event.GetAsyncValue());
 }
 
 TEST(HostSendRecvAsyncEventsTest, EmplaceAndExtractAcrossChannels) {

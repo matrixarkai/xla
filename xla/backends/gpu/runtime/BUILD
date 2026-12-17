@@ -3703,6 +3703,7 @@ cc_library(
     deps = [
         ":per_device_state",
         ":thunk",
+        ":thunk_id",
         ":thunk_proto_cc",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
@@ -3715,6 +3716,7 @@ cc_library(
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
         "//xla/tsl/concurrency:async_value",
+        "//xla/tsl/util:unique_any",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
@@ -3733,6 +3735,7 @@ xla_cc_test(
     deps = [
         ":host_send_recv_thunk",
         ":thunk",
+        ":thunk_id",
         ":thunk_proto_cc",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
