@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/shaped_slice.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
+#include "xla/tsl/util/unique_any.h"
 
 namespace xla::gpu {
 
@@ -73,34 +75,62 @@ static absl::StatusOr<bool> ShouldSkip(
 // HostSendRecvAsyncEvents
 //===----------------------------------------------------------------------===//
 
+void HostSendRecvAsyncEvents::RegisterThunk(ThunkId thunk_id) {
+  if (!state_key_.has_value()) {
+    state_key_ = thunk_id;
+  }
+}
+
+absl::StatusOr<HostSendRecvAsyncEvents::DeviceEvents*>
+HostSendRecvAsyncEvents::FindEvents(
+    se::StreamExecutor* executor, Thunk::ExecutionScopedState* execution,
+    bool create) {
+  if (execution == nullptr) {
+    if (create) {
+      return device_events_.GetOrCreate(executor->device_ordinal());
+    }
+    return device_events_.Find(executor->device_ordinal());
+  }
+  if (!state_key_.has_value()) {
+    return absl::InternalError("Host send/recv has no execution state key");
+  }
+  auto it = execution->find(*state_key_);
+  if (it == execution->end()) {
+    if (!create) {
+      return static_cast<DeviceEvents*>(nullptr);
+    }
+    it = execution->try_emplace(*state_key_, std::in_place_type<DeviceEvents>)
+             .first;
+  }
+  auto* events = tsl::any_cast<DeviceEvents>(&it->second);
+  if (events == nullptr) {
+    return absl::InternalError("Host send/recv execution state has wrong type");
+  }
+  return events;
+}
+
 absl::Status HostSendRecvAsyncEvents::Emplace(
-    se::StreamExecutor* executor, int32_t channel_id,
-    tsl::AsyncValueRef<std::unique_ptr<se::Event>> event) {
-  ABSL_ASSIGN_OR_RETURN(DeviceEvents * device_events,
-                        device_events_.GetOrCreate(executor->device_ordinal()));
-  if (auto it = device_events->events.try_emplace(channel_id, std::move(event));
-      it.second) {
+    se::StreamExecutor* executor, int64_t channel_id, Event event,
+    Thunk::ExecutionScopedState* execution) {
+  ABSL_ASSIGN_OR_RETURN(auto* events, FindEvents(executor, execution, true));
+  if (events->events.try_emplace(channel_id, std::move(event)).second) {
     return absl::OkStatus();
   }
-
   return absl::InternalError(absl::StrFormat(
       "Async send/recv event already exists (channel_id=%d)", channel_id));
 }
 
-absl::StatusOr<AsyncValueRef<std::unique_ptr<se::Event>>>
-HostSendRecvAsyncEvents::Extract(se::StreamExecutor* executor,
-                                 int32_t channel_id) {
-  DeviceEvents* device_events = device_events_.Find(executor->device_ordinal());
-  if (device_events == nullptr) {
-    return absl::InternalError(absl::StrFormat(
-        "Async send/recv event was not found (channel_id==%d)", channel_id));
+absl::StatusOr<HostSendRecvAsyncEvents::Event> HostSendRecvAsyncEvents::Extract(
+    se::StreamExecutor* executor, int64_t channel_id,
+    Thunk::ExecutionScopedState* execution) {
+  ABSL_ASSIGN_OR_RETURN(auto* events, FindEvents(executor, execution, false));
+  if (events != nullptr) {
+    if (auto event = events->events.extract(channel_id)) {
+      return std::move(event.mapped());
+    }
   }
-  if (auto event = device_events->events.extract(channel_id)) {
-    return std::move(event.mapped());
-  }
-
   return absl::InternalError(absl::StrFormat(
-      "Async send/recv event was not found (channel_id==%d)", channel_id));
+      "Async send/recv event was not found (channel_id=%d)", channel_id));
 }
 
 namespace {
@@ -130,7 +160,11 @@ HostSendThunk::HostSendThunk(
       channel_id_(channel_id),
       events_(std::move(events)),
       frontend_attrs_(std::move(frontend_attrs)),
-      device_constraint_(device_constraint) {}
+      device_constraint_(device_constraint) {
+  if (events_ != nullptr) {
+    events_->RegisterThunk(thunk_info.thunk_id);
+  }
+}
 
 absl::StatusOr<ThunkProto> HostSendThunk::ToProto() const {
   if (events_ == nullptr) {
@@ -202,7 +236,8 @@ absl::Status HostSendThunk::ExecuteOnStream(const ExecuteParams& params) {
     ABSL_ASSIGN_OR_RETURN(
         AsyncValueRef<std::unique_ptr<se::Event>> done,
         (*send)(channel_id_, stream, slice_.shape, src, frontend_attrs_));
-    return events_->Emplace(stream->parent(), channel_id_, std::move(done));
+    return events_->Emplace(stream->parent(), channel_id_, std::move(done),
+                            params.execution_scoped_state);
   }
 
   return absl::InvalidArgumentError(
@@ -220,7 +255,11 @@ HostSendDoneThunk::HostSendDoneThunk(
       channel_id_(channel_id),
       events_(std::move(events)),
       device_constraint_(device_constraint),
-      slice_(slice) {}
+      slice_(slice) {
+  if (events_ != nullptr) {
+    events_->RegisterThunk(thunk_info.thunk_id);
+  }
+}
 
 absl::StatusOr<ThunkProto> HostSendDoneThunk::ToProto() const {
   if (events_ == nullptr) {
@@ -278,7 +317,8 @@ absl::Status HostSendDoneThunk::ExecuteOnStream(const ExecuteParams& params) {
 
   se::StreamExecutor* executor = params.stream->parent();
   ABSL_ASSIGN_OR_RETURN(auto done_event,
-                        events_->Extract(executor, channel_id_));
+                        events_->Extract(executor, channel_id_,
+                                         params.execution_scoped_state));
 
   // Wait until send handler will record an event on the stream.
   BlockUntilReady(done_event.GetAsyncValue());
@@ -307,7 +347,11 @@ HostRecvThunk::HostRecvThunk(
       channel_id_(channel_id),
       events_(std::move(events)),
       frontend_attrs_(std::move(frontend_attrs)),
-      device_constraint_(device_constraint) {}
+      device_constraint_(device_constraint) {
+  if (events_ != nullptr) {
+    events_->RegisterThunk(thunk_info.thunk_id);
+  }
+}
 
 absl::StatusOr<ThunkProto> HostRecvThunk::ToProto() const {
   if (events_ == nullptr) {
@@ -379,7 +423,8 @@ absl::Status HostRecvThunk::ExecuteOnStream(const ExecuteParams& params) {
     ABSL_ASSIGN_OR_RETURN(
         AsyncValueRef<std::unique_ptr<se::Event>> done,
         (*recv)(channel_id_, stream, shape_, &dst, frontend_attrs_));
-    return events_->Emplace(stream->parent(), channel_id_, std::move(done));
+    return events_->Emplace(stream->parent(), channel_id_, std::move(done),
+                            params.execution_scoped_state);
   }
 
   return absl::InvalidArgumentError(
@@ -398,7 +443,11 @@ HostRecvDoneThunk::HostRecvDoneThunk(
       channel_id_(channel_id),
       events_(std::move(events)),
       device_constraint_(device_constraint),
-      slice_(slice) {}
+      slice_(slice) {
+  if (events_ != nullptr) {
+    events_->RegisterThunk(thunk_info.thunk_id);
+  }
+}
 
 absl::StatusOr<ThunkProto> HostRecvDoneThunk::ToProto() const {
   if (events_ == nullptr) {
@@ -457,7 +506,8 @@ absl::Status HostRecvDoneThunk::ExecuteOnStream(const ExecuteParams& params) {
 
   se::StreamExecutor* executor = params.stream->parent();
   ABSL_ASSIGN_OR_RETURN(auto done_event,
-                        events_->Extract(executor, channel_id_));
+                        events_->Extract(executor, channel_id_,
+                                         params.execution_scoped_state));
 
   // Wait until send handler will record an event on the stream.
   BlockUntilReady(done_event.GetAsyncValue());

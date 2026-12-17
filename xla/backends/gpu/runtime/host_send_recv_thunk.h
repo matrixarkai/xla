@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
@@ -55,35 +56,38 @@ namespace xla::gpu {
 // We  keep track of Send/Recv commands in flight, and synchronize `send` and
 // `recv` operations with corresponding `send-done` and `recv-done`.
 //
-// Each channel can have at most one event in flight for a given executor.
-//
-// We have a single instance of `HostSendRecvAsyncEvents` for each Gpu
-// executable, and all thunks share it using a shared pointer.
-//
-// TODO(ezhulenev): Rename to `SendRecvEvents` once we remove deprecated XLA
-// runtime, as it has name conflict.
+// The thunk family shares a stable key, but in-flight events normally live in
+// the executable's per-invocation state. One invocation cannot consume
+// another invocation's event, and abandoning an invocation releases its map.
 class HostSendRecvAsyncEvents {
  public:
+  using Event = tsl::AsyncValueRef<std::unique_ptr<se::Event>>;
+
   explicit HostSendRecvAsyncEvents(int devices_per_host = 0)
       : device_events_(devices_per_host) {}
 
-  // Emplace a new send/recv completion event.
-  absl::Status Emplace(se::StreamExecutor* executor, int32_t channel_id,
-                       tsl::AsyncValueRef<std::unique_ptr<se::Event>> event);
+  // Called during thunk construction, before the executable can run.
+  void RegisterThunk(ThunkId thunk_id);
 
-  // Extract a send/recv completion event.
-  absl::StatusOr<tsl::AsyncValueRef<std::unique_ptr<se::Event>>> Extract(
-      se::StreamExecutor* executor, int32_t channel_id);
+  absl::Status Emplace(se::StreamExecutor* executor, int64_t channel_id,
+                       Event event,
+                       Thunk::ExecutionScopedState* execution = nullptr);
+  absl::StatusOr<Event> Extract(
+      se::StreamExecutor* executor, int64_t channel_id,
+      Thunk::ExecutionScopedState* execution = nullptr);
 
  private:
-  // Not internally synchronized. Relies on the caller serializing host-side
-  // thunk execution per device (e.g., PJRT per-device execute_thread).
   struct DeviceEvents {
-    absl::flat_hash_map</*channel_id=*/int64_t,
-                        tsl::AsyncValueRef<std::unique_ptr<se::Event>>>
-        events;
+    absl::flat_hash_map<int64_t, Event> events;
   };
 
+  absl::StatusOr<DeviceEvents*> FindEvents(
+      se::StreamExecutor* executor, Thunk::ExecutionScopedState* execution,
+      bool create);
+
+  std::optional<ThunkId> state_key_;
+  // Standalone thunk callers without execution state keep the legacy
+  // per-device storage and must serialize their host-side calls.
   PerDeviceState<DeviceEvents> device_events_;
 };
 
