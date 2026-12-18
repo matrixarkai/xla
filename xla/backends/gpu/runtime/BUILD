@@ -2366,16 +2366,43 @@ xla_test(
 )
 
 cc_library(
+    name = "all_to_all_peer_plan",
+    srcs = ["all_to_all_peer_plan.cc"],
+    hdrs = ["all_to_all_peer_plan.h"],
+    deps = [
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:event",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "all_to_all_peer_plan_test",
+    srcs = ["all_to_all_peer_plan_test.cc"],
+    deps = [
+        ":all_to_all_peer_plan",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:event",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "all_to_all_thunk",
     srcs = ["all_to_all_thunk.cc"],
     hdrs = ["all_to_all_thunk.h"],
     deps = [
+        ":all_to_all_peer_plan",
         ":collective_execution",
+        ":collective_params",
         ":collective_thunk",
         ":collective_thunk_proto_cc",
-        ":per_device_state",
         ":thunk",
         ":thunk_proto_cc",
+        "//xla:executable_run_options",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:util",
@@ -2392,9 +2419,9 @@ cc_library(
         "//xla/service:rendezvous",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:event",
-        "//xla/stream_executor:memory_allocation",
         "//xla/stream_executor:stream",
         "//xla/tsl/platform:logging",
+        "//xla/tsl/util:unique_any",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/container:inlined_vector",
@@ -2402,7 +2429,6 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
     ],
 )
