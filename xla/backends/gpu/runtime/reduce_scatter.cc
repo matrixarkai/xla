@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -26,6 +27,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
@@ -35,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
@@ -59,12 +62,43 @@ const Shape& OutputShape(const HloReduceScatterInstruction* rs, int64_t index) {
   return rs->shape().IsTuple() ? rs->shape().tuple_shapes(index) : rs->shape();
 }
 
+// Moving a dimension that is size one in both shapes leaves physical offsets
+// unchanged. Keep every other layout property, including element size and
+// memory space, in the comparison.
+bool HasSamePhysicalOrder(const Shape& in, const Shape& out) {
+  if (!in.has_layout() || !out.has_layout()) {
+    return false;
+  }
+  if (LayoutUtil::Equal(in.layout(), out.layout())) {
+    return true;
+  }
+  if (in.dimensions().size() != out.dimensions().size() ||
+      !in.layout().tiles().empty() || !out.layout().tiles().empty() ||
+      !in.layout().split_configs().empty() ||
+      !out.layout().split_configs().empty() || in.layout().has_physical_shape() ||
+      out.layout().has_physical_shape() ||
+      in.layout().tail_padding_alignment_in_elements() != 1 ||
+      out.layout().tail_padding_alignment_in_elements() != 1) {
+    return false;
+  }
+  auto normalize = [&](Layout layout) {
+    auto* order = layout.mutable_minor_to_major();
+    order->erase(std::remove_if(order->begin(), order->end(),
+                                [&](int64_t dim) {
+                                  return in.dimensions(dim) == 1 &&
+                                         out.dimensions(dim) == 1;
+                                }),
+                 order->end());
+    return layout;
+  };
+  return LayoutUtil::Equal(normalize(in.layout()), normalize(out.layout()));
+}
+
 // Returns true if the part of `in` reduced into rank `i` is the contiguous
 // range [i * O, (i + 1) * O), where O is the number of elements of `out`.
 bool IsPerRankInputContiguous(const HloReduceScatterInstruction* rs,
                               const Shape& in, const Shape& out) {
-  if (!in.has_layout() || !out.has_layout() ||
-      !LayoutUtil::Equal(in.layout(), out.layout())) {
+  if (!HasSamePhysicalOrder(in, out)) {
     VLOG(3) << "Reduce-scatter " << rs->name()
             << " is not flattenable: input and output layouts do not match.";
     return false;
@@ -92,6 +126,57 @@ bool IsPerRankInputContiguous(const HloReduceScatterInstruction* rs,
 }
 
 }  // namespace
+
+absl::StatusOr<ReduceScatterTilePlan> PlanReduceScatterTiles(
+    int64_t num_devices, int64_t scatter_dim,
+    absl::Span<const int64_t> input_shape,
+    absl::Span<const int64_t> input_tile,
+    absl::Span<const int64_t> output_tile) {
+  const int64_t rank = input_shape.size();
+  if (num_devices <= 0 || scatter_dim < 0 || scatter_dim >= rank ||
+      input_tile.size() != input_shape.size() ||
+      output_tile.size() != input_shape.size()) {
+    return absl::InvalidArgumentError("Invalid reduce-scatter tile geometry.");
+  }
+
+  // A block exists for each producer rank and has one signal slot per peer.
+  const int64_t max_programs_per_rank =
+      std::numeric_limits<int32_t>::max() / num_devices / num_devices;
+  int64_t programs_per_rank = 1;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    const int64_t extent = input_shape[dim];
+    const int64_t tile = input_tile[dim];
+    const int64_t output = output_tile[dim];
+    if (extent <= 0 || tile <= 0 || output <= 0) {
+      return absl::InvalidArgumentError(
+          "Reduce-scatter shapes and tiles must have positive extents.");
+    }
+
+    int64_t blocks;
+    if (dim == scatter_dim) {
+      if (extent % num_devices != 0 || tile % num_devices != 0 ||
+          tile / num_devices != output ||
+          (extent / num_devices) % tile != 0) {
+        return absl::InvalidArgumentError(
+            "Reduce-scatter tiles must evenly divide each producer's shard.");
+      }
+      blocks = extent / num_devices / tile;
+    } else {
+      if (tile != output) {
+        return absl::InvalidArgumentError(
+            "Reduce-scatter input and output tiles must match on other axes.");
+      }
+      blocks = 1 + (extent - 1) / tile;
+    }
+    if (blocks > max_programs_per_rank / programs_per_rank) {
+      return absl::InvalidArgumentError(
+          "Reduce-scatter signal table exceeds signed 32-bit indexing.");
+    }
+    programs_per_rank *= blocks;
+  }
+  return ReduceScatterTilePlan{input_shape[scatter_dim] / num_devices,
+                               programs_per_rank};
+}
 
 bool IsReduceScatterFlattenable(const HloReduceScatterInstruction* rs) {
   const int64_t num_operands = rs->operand_count();
@@ -140,7 +225,7 @@ absl::Status IsReduceScatterKernelSupported(
     return absl::UnimplementedError(
         "Cross-host symmetric memory collectives are not supported.");
   }
-  if (num_devices == 1) {
+  if (num_devices <= 1) {
     return absl::UnimplementedError(
         "Degenerate collectives with a single device per replica group are not "
         "supported by collective kernels.");
@@ -175,14 +260,17 @@ absl::Status IsReduceScatterKernelSupported(
   // Triton pads tile sizes to powers of 2, so the output slice per rank
   // (`num_output_elements / num_devices`) must be divisible by `num_devices`
   // along the scatter dimension (or overall when flattenable).
+  if (num_output_elements <= 0) {
+    return absl::UnimplementedError(
+        "Reduce-scatter kernel requires nonempty outputs.");
+  }
   if (num_output_elements % num_devices != 0) {
     return absl::UnimplementedError(
         "Reduce-scatter kernel requires the output element count to be "
         "divisible by the number of devices.");
   }
-  const int64_t input_bytes = num_output_elements * num_devices *
-                              primitive_util::ByteWidth(element_type);
-  if (input_bytes > kMaxReduceScatterSizeBytes) {
+  if (num_output_elements > kMaxReduceScatterSizeBytes / num_devices /
+                                primitive_util::ByteWidth(element_type)) {
     return absl::UnimplementedError(
         "Custom reduce-scatter strategy is only supported for small inputs.");
   }
@@ -259,15 +347,22 @@ absl::StatusOr<CollectiveKernelSpec> CreateReduceScatterKernelSpec(
     const HloInstruction* instr, const LaunchDimensions& launch_dimensions,
     SymmetricMemoryType scratch_memory_type) {
   int64_t group_size = instr->GetModule()->config().replica_count();
-  if (!instr->replica_groups().empty() &&
-      instr->replica_groups()[0].replica_ids_size() > 0) {
-    group_size = instr->replica_groups()[0].replica_ids_size();
+  if (const auto& devices = instr->device_list();
+      devices && devices->num_devices_per_group() > 0) {
+    group_size = devices->num_devices_per_group();
   }
   const int64_t num_operands = instr->operand_count();
   TF_RET_CHECK(num_operands >= 1)
       << "reduce-scatter requires at least one operand";
 
-  const int64_t num_signal_flags = group_size * launch_dimensions.num_blocks();
+  const auto& blocks = launch_dimensions.block_counts();
+  TF_RET_CHECK(group_size > 0 && blocks.x > 0 && blocks.y == 1 &&
+               blocks.z == 1)
+      << "reduce-scatter requires a nonempty one-dimensional launch";
+  TF_RET_CHECK(blocks.x <= static_cast<uint64_t>(
+                               std::numeric_limits<int32_t>::max() / group_size))
+      << "reduce-scatter signal table exceeds signed 32-bit indexing";
+  const int64_t num_signal_flags = group_size * static_cast<int64_t>(blocks.x);
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
 

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -48,8 +49,23 @@ struct ReduceScatterInfo {
   int64_t num_output_elements;
 };
 
+// Geometry for one operand in the producer-symmetric reduce-scatter grid.
+struct ReduceScatterTilePlan {
+  int64_t elements_per_rank;
+  int64_t programs_per_rank;
+};
+
+// The scatter axis is partitioned exactly across producer blocks. Other axes
+// may have a masked tail tile. The signal table uses signed 32-bit indices.
+absl::StatusOr<ReduceScatterTilePlan> PlanReduceScatterTiles(
+    int64_t num_devices, int64_t scatter_dim,
+    absl::Span<const int64_t> input_shape,
+    absl::Span<const int64_t> input_tile,
+    absl::Span<const int64_t> output_tile);
+
 // Returns true if every operand's scatter dimension is its most-major
-// non-trivial physical dimension and its output has the same layout, so the
+// non-trivial physical dimension and its output has the same physical order
+// (possibly with shared size-one axes in different positions), so the
 // part of the input reduced into rank `i` is the contiguous slice
 // `[i * O_k, (i + 1) * O_k)`.
 bool IsReduceScatterFlattenable(const HloReduceScatterInstruction* rs);
