@@ -2485,13 +2485,7 @@ absl::Status FlattenReduceScatterFusion(
   original_output_shapes.reserve(num_operands);
   param_shapes.reserve(num_operands);
   output_shapes.reserve(num_operands);
-  auto output_shapes = GetOutputShapes(rs);
-  for (int64_t i = 0; i < output_shapes.size(); ++i) {
-    const Shape& output_shape = output_shapes[i];
-    if (!LayoutUtil::Equal(rs->operand(i)->shape().layout(),
-                           output_shape.layout())) {
-      return true;
-    }
+  for (const Shape& output_shape : GetOutputShapes(rs)) {
     ABSL_ASSIGN_OR_RETURN(
         FlatReduceScatterShapes flat_shapes,
         GetFlatReduceScatterShapes(output_shape.element_type(), num_devices,
