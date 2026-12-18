@@ -192,18 +192,23 @@ static absl::Status SetupDeviceSlot(int device_ordinal, DeviceTestSlot& slot,
                                     thunk, device_assignment, slot);
 }
 
-static absl::Status RunExecuteOnStreamPhase(DeviceTestSlot& slot,
-                                            AllToAllThunk& thunk,
-                                            int device_ordinal, int phase) {
+static absl::Status RunExecuteOnStreamPhase(
+    DeviceTestSlot& slot, AllToAllThunk& thunk, int device_ordinal, int phase,
+    TestThunkParams* second_execution = nullptr) {
+  const auto& buffers =
+      second_execution ? slot.update_buffers : slot.create_buffers;
   ABSL_RETURN_IF_ERROR(
-      PrepareInputs(*slot.stream, slot.create_buffers, device_ordinal, phase));
+      PrepareInputs(*slot.stream, buffers, device_ordinal, phase));
 
   BufferAllocations allocations =
-      MakeBufferAllocations(slot, slot.create_buffers);
-  Thunk::ExecuteParams execute_params = MakeExecuteParams(slot, allocations);
+      MakeBufferAllocations(slot, buffers);
+  Thunk::ExecuteParams execute_params = second_execution
+      ? Thunk::ExecuteParams::CloneWithNewAllocations(
+            second_execution->ExecuteParams(), allocations)
+      : MakeExecuteParams(slot, allocations);
 
   ABSL_RETURN_IF_ERROR(ExecuteOnStreamAndBlock(thunk, execute_params));
-  return VerifyOutput(*slot.stream, DestinationBuffers(slot.create_buffers),
+  return VerifyOutput(*slot.stream, DestinationBuffers(buffers),
                       device_ordinal, phase);
 }
 
@@ -283,11 +288,8 @@ TEST_P(AllToAllP2PMemcpyTest, ExecuteOnStream) {
       num_devices, "alltoall_p2p_execute", [&](int d) -> absl::Status {
         ABSL_RETURN_IF_ERROR(
             SetupDeviceSlot(d, slots[d], thunk, device_assignment, num_devices));
-        ABSL_RETURN_IF_ERROR(
-            RunExecuteOnStreamPhase(slots[d], thunk, d, /*phase=*/1));
-
         BufferAllocations allocations =
-            MakeBufferAllocations(slots[d], slots[d].create_buffers);
+            MakeBufferAllocations(slots[d], slots[d].update_buffers);
         TestThunkParams thunk_params(slots[d].executor, &allocations,
                                      slots[d].stream.get());
         thunk_params.WithCommandBufferTraceStream(slots[d].stream.get())
@@ -295,8 +297,13 @@ TEST_P(AllToAllP2PMemcpyTest, ExecuteOnStream) {
             .WithCollectiveCliques(&slots[d].collective_cliques)
             .WithLocalDeviceCount(num_devices);
         ABSL_RETURN_IF_ERROR(thunk.Initialize(thunk_params.InitializeParams()));
+        // The first execution must still use its own buffers after the second
+        // execution has exchanged a different set of peer addresses.
+        ABSL_RETURN_IF_ERROR(
+            RunExecuteOnStreamPhase(slots[d], thunk, d, /*phase=*/1));
 
-        return RunExecuteOnStreamPhase(slots[d], thunk, d, /*phase=*/2);
+        return RunExecuteOnStreamPhase(
+            slots[d], thunk, d, /*phase=*/2, &thunk_params);
       }));
 }
 

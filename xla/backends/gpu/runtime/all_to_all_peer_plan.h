@@ -31,12 +31,14 @@ namespace xla::gpu {
 struct AllToAllPeerDestinations {
   int32_t receiver;
   std::vector<stream_executor::DeviceAddressBase> by_sender;
-  stream_executor::Event* event;
+  stream_executor::Event* before;
+  stream_executor::Event* after;
 };
 
 struct AllToAllPeerPlan {
   std::vector<stream_executor::DeviceAddressBase> destinations;
-  std::vector<stream_executor::Event*> events;
+  std::vector<stream_executor::Event*> before;
+  std::vector<stream_executor::Event*> after;
 };
 
 absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(

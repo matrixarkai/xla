@@ -31,11 +31,11 @@ namespace {
 TEST(AllToAllPeerPlanTest, TransposesThreeWayExchangeInRankOrder) {
   constexpr int kRanks = 3;
   std::array<std::array<int, kRanks>, kRanks> buffers{};
-  std::array<stream_executor::Event, kRanks> events;
+  std::array<stream_executor::Event, kRanks> before, after;
   std::vector<AllToAllPeerDestinations> receivers;
   // The order in which participants reach the rendezvous is immaterial.
   for (int32_t rank : {2, 0, 1}) {
-    AllToAllPeerDestinations receiver{rank, {}, &events[rank]};
+    AllToAllPeerDestinations receiver{rank, {}, &before[rank], &after[rank]};
     for (int sender = 0; sender < kRanks; ++sender) {
       receiver.by_sender.emplace_back(&buffers[rank][sender], sizeof(int));
     }
@@ -46,20 +46,22 @@ TEST(AllToAllPeerPlanTest, TransposesThreeWayExchangeInRankOrder) {
     const auto plan = MakeAllToAllPeerPlan(receivers, sender);
     ASSERT_TRUE(plan.ok()) << plan.status();
     ASSERT_EQ(plan->destinations.size(), kRanks);
-    ASSERT_EQ(plan->events.size(), kRanks);
+    ASSERT_EQ(plan->before.size(), kRanks);
+    ASSERT_EQ(plan->after.size(), kRanks);
     for (int peer = 0; peer < kRanks; ++peer) {
       EXPECT_EQ(plan->destinations[peer].opaque(), &buffers[peer][sender]);
       EXPECT_EQ(plan->destinations[peer].size(), sizeof(int));
-      EXPECT_EQ(plan->events[peer], &events[peer]);
+      EXPECT_EQ(plan->before[peer], &before[peer]);
+      EXPECT_EQ(plan->after[peer], &after[peer]);
     }
   }
 }
 
 TEST(AllToAllPeerPlanTest, RejectsDuplicateRankWrongArityAndMissingEvent) {
-  stream_executor::Event events[2];
+  stream_executor::Event before[2], after[2];
   std::vector<AllToAllPeerDestinations> receivers{
-      {0, std::vector<stream_executor::DeviceAddressBase>(2), &events[0]},
-      {1, std::vector<stream_executor::DeviceAddressBase>(2), &events[1]},
+      {0, std::vector<stream_executor::DeviceAddressBase>(2), &before[0], &after[0]},
+      {1, std::vector<stream_executor::DeviceAddressBase>(2), &before[1], &after[1]},
   };
   EXPECT_EQ(MakeAllToAllPeerPlan(receivers, -1).status().code(),
             absl::StatusCode::kInvalidArgument);
@@ -74,7 +76,7 @@ TEST(AllToAllPeerPlanTest, RejectsDuplicateRankWrongArityAndMissingEvent) {
   EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
             absl::StatusCode::kInvalidArgument);
   receivers[1].by_sender.emplace_back();
-  receivers[1].event = nullptr;
+  receivers[1].after = nullptr;
   EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
             absl::StatusCode::kInvalidArgument);
 }

@@ -31,17 +31,20 @@ absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(
   }
   AllToAllPeerPlan plan;
   plan.destinations.resize(ranks);
-  plan.events.resize(ranks, nullptr);
+  plan.before.resize(ranks, nullptr);
+  plan.after.resize(ranks, nullptr);
   for (const auto& receiver : receivers) {
     const int32_t rank = receiver.receiver;
     if (rank < 0 || rank >= ranks ||
         static_cast<int64_t>(receiver.by_sender.size()) != ranks ||
-        receiver.event == nullptr || plan.events[rank] != nullptr) {
+        receiver.before == nullptr || receiver.after == nullptr ||
+        receiver.before == receiver.after || plan.before[rank] != nullptr) {
       return absl::InvalidArgumentError(
           "All-to-all exchange returned invalid receiver metadata");
     }
     plan.destinations[rank] = receiver.by_sender[sender];
-    plan.events[rank] = receiver.event;
+    plan.before[rank] = receiver.before;
+    plan.after[rank] = receiver.after;
   }
   return plan;
 }

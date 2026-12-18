@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
-#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
@@ -94,31 +93,21 @@ class AllToAllThunk : public CollectiveThunk {
   struct DeviceState {
     // One destination slice per destination rank, indexed by communicator rank.
     std::vector<se::DeviceAddressBase> receive_pointer_map;
-    // Event to synchronize streams on different devices at the start/end of the
-    // kernel.
-    std::unique_ptr<se::Event> event;
-    // Events for all ranks in the clique, populated once during Initialize().
-    // Not internally synchronized; relies on host-side thunk initialization and
-    // execution being serialized per device.
-    std::vector<se::Event*> events;
+    // Distinct events prevent a later phase from re-recording an event
+    // before another rank has enqueued its wait for the earlier phase.
+    std::unique_ptr<se::Event> before;
+    std::unique_ptr<se::Event> after;
+    std::vector<se::Event*> peer_before;
+    std::vector<se::Event*> peer_after;
   };
 
   const AllToAllConfig config_;
   bool p2p_memcpy_enabled_ = false;
-  PerDeviceState<DeviceState> per_device_states_;
 };
 
 absl::Status RunAllToAll(bool has_split_dimension,
                          std::vector<DeviceBufferPair>& buffers,
                          se::Stream& stream, Communicator& comm);
-
-absl::Status RunMemCpyAllToAll(bool has_split_dimension,
-                               std::vector<DeviceBufferPair>& buffers,
-                               se::Stream& stream, Communicator& comm,
-                               absl::Span<const se::DeviceAddressBase> destinations,
-                               const GpuCliqueKey& clique_key, RankId rank,
-                               se::Event* event,
-                               absl::Span<se::Event* const> events);
 
 }  // namespace gpu
 }  // namespace xla
