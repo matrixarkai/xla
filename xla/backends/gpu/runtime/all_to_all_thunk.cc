@@ -249,7 +249,7 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
 absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunk::FromProto(
     ThunkInfo thunk_info, const AllToAllThunkProto& thunk_proto,
     absl::Span<const BufferAllocation> buffer_allocations,
-    int /*devices_per_host*/) {
+    int devices_per_host) {
   std::vector<CollectiveThunk::Buffer> buffers;
   buffers.reserve(thunk_proto.buffers_size());
   for (const CollectiveBufferProto& proto : thunk_proto.buffers()) {
