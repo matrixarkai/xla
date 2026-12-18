@@ -34,7 +34,7 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/stream_executor/event.h"
-#include "xla/stream_executor/memory_allocation.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
 
@@ -92,11 +92,8 @@ class AllToAllThunk : public CollectiveThunk {
 
  private:
   struct DeviceState {
-    // A uint64_t array of size num_devices. The array is used in each call to
-    // RunCollective(), but is preallocated as CUDA host memory and written to
-    // in the first call to Initialize(), since addresses won't change across
-    // calls to RunCollective().
-    std::unique_ptr<se::MemoryAllocation> receive_pointer_map;
+    // One destination slice per destination rank, indexed by communicator rank.
+    std::vector<se::DeviceAddressBase> receive_pointer_map;
     // Event to synchronize streams on different devices at the start/end of the
     // kernel.
     std::unique_ptr<se::Event> event;
@@ -118,7 +115,7 @@ absl::Status RunAllToAll(bool has_split_dimension,
 absl::Status RunMemCpyAllToAll(bool has_split_dimension,
                                std::vector<DeviceBufferPair>& buffers,
                                se::Stream& stream, Communicator& comm,
-                               uint64_t receive_pointer_map[],
+                               absl::Span<const se::DeviceAddressBase> destinations,
                                const GpuCliqueKey& clique_key, RankId rank,
                                se::Event* event,
                                absl::Span<se::Event* const> events);

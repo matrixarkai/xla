@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/runtime/all_to_all_peer_plan.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -53,7 +54,6 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/event.h"
-#include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
@@ -69,13 +69,6 @@ AllToAllConfig GetAllToAllConfig(const HloAllToAllInstruction* instr) {
   config.has_split_dimension = instr->split_dimension().has_value();
   return config;
 }
-
-// Contains the values that are passed between host threads with rendezvous.
-struct BufferRendezvousValue {
-  uint16_t rank;
-  uint64_t buffer;
-  se::Event* event;
-};
 
 }  // namespace
 
@@ -150,69 +143,52 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
     se::StreamExecutor* executor = params.executor;
     ABSL_ASSIGN_OR_RETURN(DeviceState * state, per_device_states_.GetOrCreate(
                                                    executor->device_ordinal()));
-    if (!state->receive_pointer_map) {
-      ABSL_ASSIGN_OR_RETURN(
-          state->receive_pointer_map,
-          executor->HostMemoryAllocate(num_ranks * sizeof(uint64_t)));
-    }
     if (!state->event) {
       ABSL_ASSIGN_OR_RETURN(state->event, executor->CreateEvent());
     }
     std::optional<RankId> rank =
         clique_key.rank(params.collective_params->global_device_id);
-    size_t chunk_element_count = buffers()[0].element_count / num_ranks;
+    TF_RET_CHECK(num_ranks > 0 && rank.has_value() && rank->value() < num_ranks);
     ABSL_ASSIGN_OR_RETURN(
         std::vector<DeviceBufferPair> device_buffers,
         ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
                                config_.config.operand_element_type));
+    AllToAllPeerDestinations local{
+        static_cast<int32_t>(rank->value()), {}, state->event.get()};
+    local.by_sender.reserve(num_ranks);
     if (config_.has_split_dimension) {
-      CHECK_EQ(device_buffers.size(), 1);
-    }
-    for (int peer = 0; peer < num_ranks; ++peer) {
-      BufferRendezvousValue buffer_rendezvous_value;
-      buffer_rendezvous_value.rank = rank.value().value();
-      buffer_rendezvous_value.event = state->event.get();
-      int buffer_idx = (rank.value().value() + peer) % num_ranks;
-      if (config_.has_split_dimension) {
-        buffer_rendezvous_value.buffer = reinterpret_cast<uint64_t>(
-            GpuCollectives::Slice(
-                se::DeviceAddressBase(device_buffers[0].destination_buffer),
-                device_buffers[0].element_type,
-                buffer_idx * chunk_element_count, chunk_element_count)
-                .opaque());
-      } else {
-        buffer_rendezvous_value.buffer = reinterpret_cast<uint64_t>(
-            device_buffers[buffer_idx].destination_buffer.opaque());
+      TF_RET_CHECK(device_buffers.size() == 1);
+      const auto& buffer = device_buffers.front();
+      TF_RET_CHECK(buffer.element_count % num_ranks == 0);
+      const auto count = buffer.element_count / num_ranks;
+      for (int sender = 0; sender < num_ranks; ++sender) {
+        local.by_sender.push_back(GpuCollectives::Slice(
+            buffer.destination_buffer, buffer.element_type, sender * count,
+            count));
       }
-      ABSL_ASSIGN_OR_RETURN(
-          std::shared_ptr<std::vector<BufferRendezvousValue>>
-              rendezvous_results,
-          Rendezvous<std::vector<BufferRendezvousValue>>(
-              /*name=*/"memcpy all-to-all address population",
-              /*key=*/clique_key,
-              /*value=*/buffer_rendezvous_value,
-              /*num_threads=*/num_ranks,
-              [num_ranks](
-                  absl::Span<const BufferRendezvousValue* const> values) {
-                std::vector<BufferRendezvousValue> values_copy(num_ranks);
-                for (const auto& value : values) {
-                  values_copy.at(value->rank) = *value;
-                }
-                return values_copy;
-              }));
-      int peer_buffer_idx =
-          (rank.value().value() - peer + num_ranks) % num_ranks;
-      uint64_t* recv_ptr = reinterpret_cast<uint64_t*>(
-          state->receive_pointer_map->address().opaque());
-      recv_ptr[config_.has_split_dimension ? peer_buffer_idx : peer] =
-          (*rendezvous_results)[peer_buffer_idx].buffer;
-      if (peer == 0 && state->events.empty()) {
-        state->events.reserve(num_ranks);
-        for (const BufferRendezvousValue& result : *rendezvous_results) {
-          state->events.push_back(result.event);
-        }
+    } else {
+      TF_RET_CHECK(device_buffers.size() == num_ranks);
+      for (const auto& buffer : device_buffers) {
+        local.by_sender.push_back(buffer.destination_buffer);
       }
     }
+
+    ABSL_ASSIGN_OR_RETURN(
+        auto receivers,
+        Rendezvous<std::vector<AllToAllPeerDestinations>>(
+            "memcpy all-to-all address population", clique_key, local, num_ranks,
+            [](absl::Span<const AllToAllPeerDestinations* const> values) {
+              std::vector<AllToAllPeerDestinations> result;
+              result.reserve(values.size());
+              for (const auto* value : values) {
+                result.push_back(*value);
+              }
+              return result;
+            }));
+    ABSL_ASSIGN_OR_RETURN(auto peer_plan,
+                          MakeAllToAllPeerPlan(*receivers, rank->value()));
+    state->receive_pointer_map = std::move(peer_plan.destinations);
+    state->events = std::move(peer_plan.events);
   }
   return absl::OkStatus();
 }
@@ -233,13 +209,11 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
     DeviceState* state =
         per_device_states_.Find(stream.parent()->device_ordinal());
     TF_RET_CHECK(state != nullptr);
-    uint64_t* receive_pointer_map = reinterpret_cast<uint64_t*>(
-        state->receive_pointer_map->address().opaque());
     std::optional<RankId> rank =
         clique_key.rank(params.collective_params->global_device_id);
     return xla::gpu::RunMemCpyAllToAll(config_.has_split_dimension,
                                        device_buffers, stream, comm,
-                                       receive_pointer_map, clique_key, *rank,
+                                       state->receive_pointer_map, clique_key, *rank,
                                        state->event.get(), state->events);
   }
   return xla::gpu::RunAllToAll(config_.has_split_dimension, device_buffers,
@@ -388,13 +362,14 @@ absl::Status SyncProgress(absl::string_view name,
 absl::Status RunMemCpyAllToAll(bool has_split_dimension,
                                std::vector<DeviceBufferPair>& buffers,
                                se::Stream& stream, Communicator& comm,
-                               uint64_t receive_pointer_map[],
+                               absl::Span<const se::DeviceAddressBase> destinations,
                                const GpuCliqueKey& clique_key, RankId rank,
                                se::Event* event,
                                absl::Span<se::Event* const> events) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing mem-copy-all-to-all";
   ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());
+  TF_RET_CHECK(destinations.size() == num_ranks);
   ABSL_RETURN_IF_ERROR(SyncProgress("before memcpy all-to-all", clique_key,
                                     rank, num_ranks, stream, event, events));
 
@@ -412,8 +387,7 @@ absl::Status RunMemCpyAllToAll(bool has_split_dimension,
         se::DeviceAddressBase send_slice = GpuCollectives::Slice(
             buffer.source_buffer, buffer.element_type,
             peer * chunk_element_count, chunk_element_count);
-        se::DeviceAddressBase dst_addr =
-            se::DeviceAddressBase((void*)receive_pointer_map[peer]);
+        se::DeviceAddressBase dst_addr = destinations[peer];
         ABSL_RETURN_IF_ERROR(
             stream.MemcpyD2D(&dst_addr, send_slice, send_slice.size()));
       }
@@ -425,8 +399,7 @@ absl::Status RunMemCpyAllToAll(bool has_split_dimension,
     for (int peer = 0; peer < num_ranks; ++peer) {
       auto buffer_idx = (rank.value() + peer) % num_ranks;
       // double buffer, exchange data with peer
-      se::DeviceAddressBase dst_addr =
-          se::DeviceAddressBase((void*)receive_pointer_map[peer]);
+      se::DeviceAddressBase dst_addr = destinations[buffer_idx];
       ABSL_RETURN_IF_ERROR(
           stream.MemcpyD2D(&dst_addr, buffers[buffer_idx].source_buffer,
                            buffers[buffer_idx].source_buffer.size()));
