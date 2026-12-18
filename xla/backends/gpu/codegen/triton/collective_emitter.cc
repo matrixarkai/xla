@@ -291,43 +291,14 @@ absl::StatusOr<ReduceScatterEmitterContext> CreateReduceScatterEmitterContext(
     const llvm::ArrayRef<int64_t> input_tile_shape =
         operand.input_tile.getType().getShape();
     const llvm::ArrayRef<int64_t> input_shape = operand.non_tiled_input_shape;
-    if (input_shape.empty() || scatter_dim < 0 ||
-        scatter_dim >= static_cast<int64_t>(input_shape.size()) ||
-        input_tile_shape.size() != input_shape.size()) {
-      return absl::InvalidArgumentError(
-          "Invalid scatter dimension for reduce-scatter.");
-    }
-    if (ctx.world_size <= 0 || input_shape[scatter_dim] % ctx.world_size != 0) {
-      return absl::InvalidArgumentError(
-          "Reduce-scatter scatter dimension is not divisible by world size.");
-    }
     const llvm::ArrayRef<int64_t> output_tile_shape =
         mlir::cast<mlir::RankedTensorType>(op.getType(i)).getShape();
-    if (output_tile_shape.size() != input_shape.size()) {
-      return absl::InvalidArgumentError(
-          "Reduce-scatter output tile rank must match input rank.");
-    }
-    const int64_t per_rank_size = input_shape[scatter_dim] / ctx.world_size;
-    if (input_tile_shape[scatter_dim] !=
-            output_tile_shape[scatter_dim] * ctx.world_size ||
-        per_rank_size % input_tile_shape[scatter_dim] != 0) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Reduce-scatter input tile size along the scatter dimension (",
-          input_tile_shape[scatter_dim],
-          ") must equal output_tile_size * world_size (",
-          output_tile_shape[scatter_dim] * ctx.world_size,
-          ") and divide the per-rank size (", per_rank_size, ")."));
-    }
-    int64_t programs_per_rank = per_rank_size / input_tile_shape[scatter_dim];
-    for (int64_t d = 0; d < static_cast<int64_t>(input_shape.size()); ++d) {
-      if (d == scatter_dim) {
-        continue;
-      }
-      programs_per_rank *=
-          xla::CeilOfRatio(input_shape[d], input_tile_shape[d]);
-    }
-    signal_stride = std::max(signal_stride, programs_per_rank);
-    operand.per_rank_size = per_rank_size;
+    ABSL_ASSIGN_OR_RETURN(
+        const auto plan,
+        PlanReduceScatterTiles(ctx.world_size, scatter_dim, input_shape,
+                               input_tile_shape, output_tile_shape));
+    signal_stride = std::max(signal_stride, plan.programs_per_rank);
+    operand.per_rank_size = plan.elements_per_rank;
     operand.output_tile_shape.assign(output_tile_shape.begin(),
                                      output_tile_shape.end());
   }
@@ -2476,7 +2447,13 @@ bool ShouldFlattenReduceScatter(
     return false;
   }
   const int64_t scatter_dim = rs->scatter_dimension();
-  for (const Shape& output_shape : GetOutputShapes(rs)) {
+  auto output_shapes = GetOutputShapes(rs);
+  for (int64_t i = 0; i < output_shapes.size(); ++i) {
+    const Shape& output_shape = output_shapes[i];
+    if (!LayoutUtil::Equal(rs->operand(i)->shape().layout(),
+                           output_shape.layout())) {
+      return true;
+    }
     if (scatter_dim < 0 ||
         scatter_dim >= static_cast<int64_t>(output_shape.dimensions().size()) ||
         output_shape.dimensions(scatter_dim) % num_devices != 0) {
@@ -2508,7 +2485,13 @@ absl::Status FlattenReduceScatterFusion(
   original_output_shapes.reserve(num_operands);
   param_shapes.reserve(num_operands);
   output_shapes.reserve(num_operands);
-  for (const Shape& output_shape : GetOutputShapes(rs)) {
+  auto output_shapes = GetOutputShapes(rs);
+  for (int64_t i = 0; i < output_shapes.size(); ++i) {
+    const Shape& output_shape = output_shapes[i];
+    if (!LayoutUtil::Equal(rs->operand(i)->shape().layout(),
+                           output_shape.layout())) {
+      return true;
+    }
     ABSL_ASSIGN_OR_RETURN(
         FlatReduceScatterShapes flat_shapes,
         GetFlatReduceScatterShapes(output_shape.element_type(), num_devices,

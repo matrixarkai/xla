@@ -17,6 +17,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -274,6 +275,54 @@ TEST_F(BuildReduceScatterInfoTest,
                 /*replica_groups=*/{0, 1}, /*scatter_dimension=*/1),
       IsOkAndHolds(AllOf(Field(&ReduceScatterInfo::num_devices, 2),
                          Field(&ReduceScatterInfo::num_output_elements, 8))));
+}
+
+TEST(ReduceScatterTilePlanTest, SupportsMaskedTailOutsideScatterAxis) {
+  EXPECT_THAT(PlanReduceScatterTiles(2, 0, {32, 13, 12}, {8, 8, 4}, {4, 8, 4}),
+              IsOkAndHolds(AllOf(
+                  Field(&ReduceScatterTilePlan::elements_per_rank, 16),
+                  Field(&ReduceScatterTilePlan::programs_per_rank, 12))));
+}
+
+TEST(ReduceScatterTilePlanTest, RejectsProducerTileCrossingShardBoundary) {
+  EXPECT_THAT(PlanReduceScatterTiles(2, 0, {28, 13}, {8, 8}, {4, 8}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("evenly divide")));
+}
+
+TEST(ReduceScatterTilePlanTest, RejectsMismatchedNonScatterTile) {
+  EXPECT_THAT(PlanReduceScatterTiles(2, 0, {32, 13}, {8, 8}, {4, 4}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("match on other axes")));
+}
+
+TEST(ReduceScatterTilePlanTest, RejectsZeroAndOverflowingGeometry) {
+  EXPECT_THAT(PlanReduceScatterTiles(2, 0, {32, 0}, {8, 8}, {4, 8}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("positive extents")));
+  EXPECT_THAT(PlanReduceScatterTiles(2, 0, {32, std::numeric_limits<int64_t>::max()},
+                                     {8, 1}, {4, 1}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("signed 32-bit indexing")));
+}
+
+TEST_F(BuildReduceScatterInfoTest, AllowsReorderingSharedUnitAxes) {
+  constexpr absl::string_view kModule = R"hlo(
+    HloModule test
+    sum {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY main {
+      input = f32[4,1,8]{2,1,0} parameter(0)
+      ROOT result = f32[2,1,8]{1,2,0} reduce-scatter(input),
+          dimensions={0}, replica_groups={{0,1}}, to_apply=sum
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule, 2));
+  EXPECT_TRUE(IsReduceScatterFlattenable(Cast<HloReduceScatterInstruction>(
+      module->entry_computation()->root_instruction())));
 }
 
 TEST_F(BuildReduceScatterInfoTest, FailsWhenInputAndOutputLayoutsDoNotMatch) {

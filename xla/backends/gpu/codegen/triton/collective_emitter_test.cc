@@ -715,6 +715,30 @@ TEST_F(CollectiveEmitterTest, FlattenReduceScatterFusion) {
       AllOf(HasOpcode(HloOpcode::kReduceScatter), HasShape(flat_output_shape)));
 }
 
+TEST_F(CollectiveEmitterTest, FlattensReduceScatterWithReorderedUnitAxis) {
+  constexpr absl::string_view kModule = R"hlo(
+    HloModule reduce_scatter_layout
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT result = f32[] add(lhs, rhs)
+    }
+    ENTRY main {
+      input = f32[4,1,8]{2,1,0} parameter(0)
+      ROOT rs = f32[2,1,8]{1,2,0} reduce-scatter(input),
+          dimensions={0}, replica_groups={{0,1}}, to_apply=add
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(ModuleWithFusion module, BuildModuleWithFusion(kModule));
+  auto* fusion = module.FusionInstr();
+  EXPECT_THAT(module.module->entry_computation()->root_instruction(),
+              AllOf(HasOpcode(HloOpcode::kBitcast),
+                    HasShape(ShapeUtil::MakeShapeWithDenseLayout(
+                        F32, {2, 1, 8}, {1, 2, 0}))));
+  EXPECT_THAT(fusion->operand(0),
+              HasShape(ShapeUtil::MakeShape(F32, {4, 8})));
+}
+
 TEST_F(CollectiveBlockLevelConfigTest, ReduceScatterBlockLevelConfig) {
   ASSERT_OK_AND_ASSIGN(
       ModuleWithFusion module_with_fusion,
