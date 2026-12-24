@@ -127,6 +127,16 @@ bool IsPerRankInputContiguous(const HloReduceScatterInstruction* rs,
 
 }  // namespace
 
+absl::StatusOr<int64_t> ReduceScatterPeerTileSize(int64_t peer_extent,
+                                                  int64_t preferred_tile) {
+  if (peer_extent <= 0 || preferred_tile <= 0) {
+    return absl::InvalidArgumentError("Reduce-scatter tile extents must be positive.");
+  }
+  const int64_t divisor = peer_extent & -peer_extent;
+  return std::min(divisor, static_cast<int64_t>(
+                               llvm::bit_floor(static_cast<uint64_t>(preferred_tile))));
+}
+
 absl::StatusOr<ReduceScatterTilePlan> PlanReduceScatterTiles(
     int64_t num_devices, int64_t scatter_dim,
     absl::Span<const int64_t> input_shape,
@@ -230,6 +240,10 @@ absl::Status IsReduceScatterKernelSupported(
         "Degenerate collectives with a single device per replica group are not "
         "supported by collective kernels.");
   }
+  if (num_devices > kReduceScatterMaxBlocksPerGrid) {
+    return absl::UnimplementedError(
+        "Reduce-scatter requires at least one program per device.");
+  }
   if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
     return absl::UnimplementedError(absl::StrFormat(
         "Collective kernels are only supported for power of 2 number of "
@@ -329,12 +343,21 @@ absl::StatusOr<ReduceScatterInfo> BuildReduceScatterInfo(
                         AreAllReplicasOnSameSlice(gpu_topology, *reduce_scatter,
                                                   device_assignment));
   int64_t num_output_elements = 0;
+  int64_t scratch_bytes = 0;
   for (int64_t k = 0; k < num_operands; ++k) {
     const int64_t output_elements =
         ShapeUtil::ElementsIn(OutputShape(reduce_scatter, k));
     ABSL_RETURN_IF_ERROR(IsReduceScatterKernelSupported(
         device_info, reduction_kind, num_devices, output_elements, element_type,
         is_flattenable, is_local, reduce_scatter->replica_groups()));
+    // Account for the actual padded operand allocations. Per-operand
+    // eligibility alone does not bound a fused variadic launch's scratch.
+    const int64_t operand_bytes = ShapeUtil::ByteSizeOf(reduce_scatter->operand(k)->shape());
+    if (operand_bytes > kMaxReduceScatterInputScratchBytes - scratch_bytes) {
+      return absl::UnimplementedError(
+          "Reduce-scatter exceeds the combined input scratch budget.");
+    }
+    scratch_bytes += RoundUpTo(operand_bytes, int64_t{kXlaAllocatedBufferAlignBytes});
     num_output_elements = std::max(num_output_elements, output_elements);
   }
   return ReduceScatterInfo{

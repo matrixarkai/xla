@@ -1283,7 +1283,7 @@ BlockLevelFusionConfig CreateBlockLevelFusionConfig(
 //   block 1: copies input 8..16 (for rank 1). Reduces and writes output 4..8.
 absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
     const Shape& output_shape, int64_t collective_dim, int64_t num_devices,
-    int32_t blocks_per_rank) {
+    int32_t blocks_per_rank, bool reduce_scatter) {
   TF_RET_CHECK(output_shape.dimensions(collective_dim) % num_devices == 0)
       << "Collective output " << output_shape.ToString()
       << " must be divisible by " << num_devices << " along dimension "
@@ -1294,6 +1294,11 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
   per_rank_shape.set_dimensions(collective_dim, per_rank_size);
   llvm::SmallVector<int64_t> tile_sizes =
       GreedyPowerOfTwoTiles(per_rank_shape, blocks_per_rank);
+  if (reduce_scatter) {
+    ABSL_ASSIGN_OR_RETURN(tile_sizes[collective_dim],
+                          ReduceScatterPeerTileSize(per_rank_size, tile_sizes[collective_dim]));
+    return tile_sizes;
+  }
   tile_sizes[collective_dim] = std::min(
       tile_sizes[collective_dim], static_cast<int64_t>(llvm::bit_floor(
                                       static_cast<uint64_t>(per_rank_size))));
@@ -1325,7 +1330,7 @@ GetCollectiveOutputTiles(const HloInstruction* instr, int64_t collective_dim,
     ABSL_ASSIGN_OR_RETURN(
         llvm::SmallVector<int64_t> tile_sizes,
         GetCollectiveOutputTile(output_shape, collective_dim, num_devices,
-                                blocks_per_rank));
+                                blocks_per_rank, instr->opcode() == HloOpcode::kReduceScatter));
     tiles.push_back(std::move(tile_sizes));
   }
   return tiles;

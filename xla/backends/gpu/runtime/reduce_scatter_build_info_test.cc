@@ -277,6 +277,15 @@ TEST_F(BuildReduceScatterInfoTest,
                          Field(&ReduceScatterInfo::num_output_elements, 8))));
 }
 
+TEST(ReduceScatterTilePlanTest, ChoosesDivisorsForIrregularPeerExtents) {
+  EXPECT_THAT(ReduceScatterPeerTileSize(12, 8), IsOkAndHolds(4));
+  EXPECT_THAT(ReduceScatterPeerTileSize(30, 16), IsOkAndHolds(2));
+  EXPECT_THAT(ReduceScatterPeerTileSize(16, 7), IsOkAndHolds(4));
+  EXPECT_THAT(ReduceScatterPeerTileSize(7, 4), IsOkAndHolds(1));
+  EXPECT_THAT(ReduceScatterPeerTileSize(0, 4),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("positive")));
+}
+
 TEST(ReduceScatterTilePlanTest, SupportsMaskedTailOutsideScatterAxis) {
   EXPECT_THAT(PlanReduceScatterTiles(2, 0, {32, 13, 12}, {8, 8, 4}, {4, 8, 4}),
               IsOkAndHolds(AllOf(
@@ -390,6 +399,37 @@ TEST_F(BuildReduceScatterInfoTest,
       IsOkAndHolds(AllOf(
           Field(&ReduceScatterInfo::num_devices, 2),
           Field(&ReduceScatterInfo::num_output_elements, 2 * 1024 * 1024))));
+}
+
+TEST_F(BuildReduceScatterInfoTest, RejectsCombinedScratchAboveBudget) {
+  constexpr absl::string_view kModule = R"hlo(
+    HloModule test
+    apply {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT add = f32[] add(x, y)
+    }
+    ENTRY main {
+      p = f32[4194304] parameter(0)
+      ROOT rs = (f32[2097152], f32[2097152], f32[2097152],
+                 f32[2097152], f32[2097152])
+          reduce-scatter(p, p, p, p, p), dimensions={0},
+          replica_groups={{0,1}}, to_apply=apply
+    }
+  )hlo";
+  auto device = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  stream_executor::GpuTargetConfigProto config;
+  *config.mutable_gpu_device_info() = device.ToProto();
+  config.mutable_gpu_device_info()->mutable_device_interconnect_info()->set_active_links(18);
+  config.set_platform_name("CUDA");
+  ASSERT_OK_AND_ASSIGN(auto target, gpu::GpuTargetConfig::FromProto(config));
+  GpuTopology topology("platform_version", 1, 1, 2, target);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule, 2));
+  const auto* rs = Cast<HloReduceScatterInstruction>(
+      module->entry_computation()->root_instruction());
+  EXPECT_THAT(BuildReduceScatterInfo(topology, rs, nullptr),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("combined input scratch budget")));
 }
 
 TEST_F(BuildReduceScatterInfoTest, FailsForVariadicWhenSecondOperandInvalid) {
