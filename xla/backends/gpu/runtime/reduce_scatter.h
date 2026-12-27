@@ -33,6 +33,13 @@ namespace xla::gpu {
 inline constexpr int64_t kMaxReduceScatterSizeBytes =
     16 * 1024 * 1024;  // 16 MB
 
+inline constexpr int64_t kMaxReduceScatterInputScratchBytes = 64 * 1024 * 1024;
+
+// Largest power-of-two tile that fits the preferred tile and divides the
+// extent of one peer's portion of a reduce-scatter output.
+absl::StatusOr<int64_t> ReduceScatterPeerTileSize(int64_t peer_extent,
+                                                  int64_t preferred_tile);
+
 // Maximum number of blocks per grid for the Triton reduce-scatter kernel.
 inline constexpr int64_t kReduceScatterMaxBlocksPerGrid = 64;
 

@@ -56,6 +56,21 @@ namespace xla::gpu {
 
 namespace {
 
+// The runtime allocates two copies of each padded input buffer.
+absl::StatusOr<int64_t> ReserveInputScratch(const Shape& shape,
+                                            int64_t& remaining_bytes) {
+  const int64_t bytes = ShapeUtil::ByteSizeOf(shape);
+  constexpr int64_t alignment = kXlaAllocatedBufferAlignBytes;
+  const int64_t aligned_budget = remaining_bytes - remaining_bytes % alignment;
+  if (bytes > aligned_budget) {
+    return absl::UnimplementedError(
+        "Reduce-scatter exceeds the combined input scratch budget.");
+  }
+  const int64_t padded_bytes = RoundUpTo(bytes, alignment);
+  remaining_bytes -= padded_bytes;
+  return padded_bytes;
+}
+
 // Returns the shape of output `index` of `rs` (the shape itself for a
 // single-operand reduce-scatter).
 const Shape& OutputShape(const HloReduceScatterInstruction* rs, int64_t index) {
@@ -126,6 +141,17 @@ bool IsPerRankInputContiguous(const HloReduceScatterInstruction* rs,
 }
 
 }  // namespace
+
+absl::StatusOr<int64_t> ReduceScatterPeerTileSize(int64_t peer_extent,
+                                                  int64_t preferred_tile) {
+  if (peer_extent <= 0 || preferred_tile <= 0) {
+    return absl::InvalidArgumentError(
+        "Reduce-scatter tile extents must be positive.");
+  }
+  const int64_t divisor = peer_extent & -peer_extent;
+  return std::min(divisor, static_cast<int64_t>(llvm::bit_floor(
+                               static_cast<uint64_t>(preferred_tile))));
+}
 
 absl::StatusOr<ReduceScatterTilePlan> PlanReduceScatterTiles(
     int64_t num_devices, int64_t scatter_dim,
@@ -230,6 +256,10 @@ absl::Status IsReduceScatterKernelSupported(
         "Degenerate collectives with a single device per replica group are not "
         "supported by collective kernels.");
   }
+  if (num_devices > kReduceScatterMaxBlocksPerGrid) {
+    return absl::UnimplementedError(
+        "Reduce-scatter requires at least one program per device.");
+  }
   if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
     return absl::UnimplementedError(absl::StrFormat(
         "Collective kernels are only supported for power of 2 number of "
@@ -329,12 +359,19 @@ absl::StatusOr<ReduceScatterInfo> BuildReduceScatterInfo(
                         AreAllReplicasOnSameSlice(gpu_topology, *reduce_scatter,
                                                   device_assignment));
   int64_t num_output_elements = 0;
+  int64_t remaining_scratch = kMaxReduceScatterInputScratchBytes;
   for (int64_t k = 0; k < num_operands; ++k) {
     const int64_t output_elements =
         ShapeUtil::ElementsIn(OutputShape(reduce_scatter, k));
     ABSL_RETURN_IF_ERROR(IsReduceScatterKernelSupported(
         device_info, reduction_kind, num_devices, output_elements, element_type,
         is_flattenable, is_local, reduce_scatter->replica_groups()));
+    // Account for the actual padded operand allocations. Per-operand
+    // eligibility alone does not bound a fused variadic launch's scratch.
+    ABSL_RETURN_IF_ERROR(
+        ReserveInputScratch(reduce_scatter->operand(k)->shape(),
+                            remaining_scratch)
+            .status());
     num_output_elements = std::max(num_output_elements, output_elements);
   }
   return ReduceScatterInfo{
@@ -393,10 +430,11 @@ absl::StatusOr<CollectiveKernelSpec> CreateReduceScatterKernelSpec(
   // One symmetric scratch buffer per operand that holds this rank's full input
   // (= input size). Double-buffering is handled by the should_double_buffer
   // flag.
+  int64_t remaining_scratch = kMaxReduceScatterInputScratchBytes;
   for (int32_t i = 0; i < num_operands; ++i) {
-    const int64_t remote_size = xla::RoundUpTo<uint64_t>(
-        ShapeUtil::ByteSizeOf(instr->operand(i)->shape()),
-        kXlaAllocatedBufferAlignBytes);
+    ABSL_ASSIGN_OR_RETURN(
+        const int64_t remote_size,
+        ReserveInputScratch(instr->operand(i)->shape(), remaining_scratch));
     codegen_config.argument_descriptors.push_back(
         {KernelArgType::kScratchBuffer, /*index=*/1 + i});
     kernel_spec.scratch_buffers.push_back({remote_size,
