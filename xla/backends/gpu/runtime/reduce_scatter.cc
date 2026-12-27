@@ -58,7 +58,7 @@ namespace {
 
 // The runtime allocates two copies of each padded input buffer.
 absl::StatusOr<int64_t> ReserveInputScratch(const Shape& shape,
-                                           int64_t& remaining_bytes) {
+                                            int64_t& remaining_bytes) {
   const int64_t bytes = ShapeUtil::ByteSizeOf(shape);
   constexpr int64_t alignment = kXlaAllocatedBufferAlignBytes;
   const int64_t aligned_budget = remaining_bytes - remaining_bytes % alignment;
@@ -145,11 +145,12 @@ bool IsPerRankInputContiguous(const HloReduceScatterInstruction* rs,
 absl::StatusOr<int64_t> ReduceScatterPeerTileSize(int64_t peer_extent,
                                                   int64_t preferred_tile) {
   if (peer_extent <= 0 || preferred_tile <= 0) {
-    return absl::InvalidArgumentError("Reduce-scatter tile extents must be positive.");
+    return absl::InvalidArgumentError(
+        "Reduce-scatter tile extents must be positive.");
   }
   const int64_t divisor = peer_extent & -peer_extent;
-  return std::min(divisor, static_cast<int64_t>(
-                               llvm::bit_floor(static_cast<uint64_t>(preferred_tile))));
+  return std::min(divisor, static_cast<int64_t>(llvm::bit_floor(
+                               static_cast<uint64_t>(preferred_tile))));
 }
 
 absl::StatusOr<ReduceScatterTilePlan> PlanReduceScatterTiles(
@@ -369,7 +370,8 @@ absl::StatusOr<ReduceScatterInfo> BuildReduceScatterInfo(
     // eligibility alone does not bound a fused variadic launch's scratch.
     ABSL_RETURN_IF_ERROR(
         ReserveInputScratch(reduce_scatter->operand(k)->shape(),
-                            remaining_scratch).status());
+                            remaining_scratch)
+            .status());
     num_output_elements = std::max(num_output_elements, output_elements);
   }
   return ReduceScatterInfo{

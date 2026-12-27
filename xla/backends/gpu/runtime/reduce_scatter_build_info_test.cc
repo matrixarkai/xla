@@ -282,8 +282,9 @@ TEST(ReduceScatterTilePlanTest, ChoosesDivisorsForIrregularPeerExtents) {
   EXPECT_THAT(ReduceScatterPeerTileSize(30, 16), IsOkAndHolds(2));
   EXPECT_THAT(ReduceScatterPeerTileSize(16, 7), IsOkAndHolds(4));
   EXPECT_THAT(ReduceScatterPeerTileSize(7, 4), IsOkAndHolds(1));
-  EXPECT_THAT(ReduceScatterPeerTileSize(0, 4),
-              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("positive")));
+  EXPECT_THAT(
+      ReduceScatterPeerTileSize(0, 4),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("positive")));
 }
 
 TEST(ReduceScatterTilePlanTest, SupportsMaskedTailOutsideScatterAxis) {
@@ -420,7 +421,9 @@ TEST_F(BuildReduceScatterInfoTest, RejectsCombinedScratchAboveBudget) {
   auto device = TestGpuDeviceInfo::H100SXMDeviceInfo();
   stream_executor::GpuTargetConfigProto config;
   *config.mutable_gpu_device_info() = device.ToProto();
-  config.mutable_gpu_device_info()->mutable_device_interconnect_info()->set_active_links(18);
+  config.mutable_gpu_device_info()
+      ->mutable_device_interconnect_info()
+      ->set_active_links(18);
   config.set_platform_name("CUDA");
   ASSERT_OK_AND_ASSIGN(auto target, gpu::GpuTargetConfig::FromProto(config));
   GpuTopology topology("platform_version", 1, 1, 2, target);

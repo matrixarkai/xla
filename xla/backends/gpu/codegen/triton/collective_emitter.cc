@@ -1295,8 +1295,9 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
   llvm::SmallVector<int64_t> tile_sizes =
       GreedyPowerOfTwoTiles(per_rank_shape, blocks_per_rank);
   if (reduce_scatter) {
-    ABSL_ASSIGN_OR_RETURN(tile_sizes[collective_dim],
-                          ReduceScatterPeerTileSize(per_rank_size, tile_sizes[collective_dim]));
+    ABSL_ASSIGN_OR_RETURN(
+        tile_sizes[collective_dim],
+        ReduceScatterPeerTileSize(per_rank_size, tile_sizes[collective_dim]));
     return tile_sizes;
   }
   tile_sizes[collective_dim] = std::min(
@@ -1330,7 +1331,8 @@ GetCollectiveOutputTiles(const HloInstruction* instr, int64_t collective_dim,
     ABSL_ASSIGN_OR_RETURN(
         llvm::SmallVector<int64_t> tile_sizes,
         GetCollectiveOutputTile(output_shape, collective_dim, num_devices,
-                                blocks_per_rank, instr->opcode() == HloOpcode::kReduceScatter));
+                                blocks_per_rank,
+                                instr->opcode() == HloOpcode::kReduceScatter));
     tiles.push_back(std::move(tile_sizes));
   }
   return tiles;
