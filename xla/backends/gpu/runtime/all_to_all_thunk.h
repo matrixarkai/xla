@@ -93,6 +93,7 @@ class AllToAllThunk : public CollectiveThunk {
   struct DeviceState {
     // One destination slice per destination rank, indexed by communicator rank.
     std::vector<se::DeviceAddressBase> receive_pointer_map;
+    std::vector<se::DeviceAddressBase> send_slices;
     // Distinct events prevent a later phase from re-recording an event
     // before another rank has enqueued its wait for the earlier phase.
     std::unique_ptr<se::Event> before;

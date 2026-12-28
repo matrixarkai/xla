@@ -16,12 +16,49 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/all_to_all_peer_plan.h"
 
 #include <cstdint>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 
 namespace xla::gpu {
+
+absl::Status ValidateAllToAllPeerExchange(
+    absl::Span<const AllToAllPeerDestinations> participants) {
+  const int64_t ranks = participants.size();
+  if (ranks == 0) {
+    return absl::InvalidArgumentError(
+        "All-to-all exchange has no participants");
+  }
+  std::vector<const AllToAllPeerDestinations*> by_rank(ranks, nullptr);
+  for (const auto& participant : participants) {
+    const int32_t rank = participant.receiver;
+    if (rank < 0 || rank >= ranks || by_rank[rank] != nullptr ||
+        participant.by_sender.size() != participants.size() ||
+        participant.by_receiver.size() != participants.size() ||
+        participant.before == nullptr || participant.after == nullptr ||
+        participant.before == participant.after) {
+      return absl::InvalidArgumentError(
+          "All-to-all exchange returned invalid participant metadata");
+    }
+    by_rank[rank] = &participant;
+  }
+  for (int64_t sender = 0; sender < ranks; ++sender) {
+    for (int64_t receiver = 0; receiver < ranks; ++receiver) {
+      const auto& source = by_rank[sender]->by_receiver[receiver];
+      const auto& destination = by_rank[receiver]->by_sender[sender];
+      if (source.size() != destination.size() ||
+          (source.size() != 0 &&
+           (source.opaque() == nullptr || destination.opaque() == nullptr))) {
+        return absl::InvalidArgumentError(
+            "All-to-all peer copy has incompatible source and destination "
+            "buffers");
+      }
+    }
+  }
+  return absl::OkStatus();
+}
 
 absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(
     absl::Span<const AllToAllPeerDestinations> receivers, int32_t sender) {

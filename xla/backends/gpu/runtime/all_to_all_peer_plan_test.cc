@@ -35,7 +35,8 @@ TEST(AllToAllPeerPlanTest, TransposesThreeWayExchangeInRankOrder) {
   std::vector<AllToAllPeerDestinations> receivers;
   // The order in which participants reach the rendezvous is immaterial.
   for (int32_t rank : {2, 0, 1}) {
-    AllToAllPeerDestinations receiver{rank, {}, &before[rank], &after[rank]};
+    AllToAllPeerDestinations receiver{
+        rank, {}, &before[rank], &after[rank], {}};
     for (int sender = 0; sender < kRanks; ++sender) {
       receiver.by_sender.emplace_back(&buffers[rank][sender], sizeof(int));
     }
@@ -60,8 +61,16 @@ TEST(AllToAllPeerPlanTest, TransposesThreeWayExchangeInRankOrder) {
 TEST(AllToAllPeerPlanTest, RejectsDuplicateRankWrongArityAndMissingEvent) {
   stream_executor::Event before[2], after[2];
   std::vector<AllToAllPeerDestinations> receivers{
-      {0, std::vector<stream_executor::DeviceAddressBase>(2), &before[0], &after[0]},
-      {1, std::vector<stream_executor::DeviceAddressBase>(2), &before[1], &after[1]},
+      {0,
+       std::vector<stream_executor::DeviceAddressBase>(2),
+       &before[0],
+       &after[0],
+       {}},
+      {1,
+       std::vector<stream_executor::DeviceAddressBase>(2),
+       &before[1],
+       &after[1],
+       {}},
   };
   EXPECT_EQ(MakeAllToAllPeerPlan(receivers, -1).status().code(),
             absl::StatusCode::kInvalidArgument);
@@ -79,6 +88,28 @@ TEST(AllToAllPeerPlanTest, RejectsDuplicateRankWrongArityAndMissingEvent) {
   receivers[1].after = nullptr;
   EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
             absl::StatusCode::kInvalidArgument);
+}
+
+TEST(AllToAllPeerPlanTest, ValidatesTransposedCopySizesBeforeLaunch) {
+  stream_executor::Event before[2], after[2];
+  int storage[2][2]{};
+  using Address = stream_executor::DeviceAddressBase;
+  const Address first(&storage[0][0], sizeof(int));
+  const Address second(&storage[1][1], sizeof(int));
+  std::vector<AllToAllPeerDestinations> participants{
+      {1, {Address{}, second}, &before[1], &after[1], {Address{}, second}},
+      {0, {first, Address{}}, &before[0], &after[0], {first, Address{}}},
+  };
+  EXPECT_TRUE(ValidateAllToAllPeerExchange(participants).ok());
+
+  participants[1].by_receiver[1] = first;
+  EXPECT_EQ(ValidateAllToAllPeerExchange(participants).code(),
+            absl::StatusCode::kInvalidArgument);
+  participants[0].by_sender[0] = Address(nullptr, sizeof(int));
+  EXPECT_EQ(ValidateAllToAllPeerExchange(participants).code(),
+            absl::StatusCode::kInvalidArgument);
+  participants[0].by_sender[0] = second;
+  EXPECT_TRUE(ValidateAllToAllPeerExchange(participants).ok());
 }
 
 }  // namespace
