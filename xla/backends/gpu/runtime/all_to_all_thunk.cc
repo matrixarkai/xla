@@ -75,9 +75,8 @@ AllToAllConfig GetAllToAllConfig(const HloAllToAllInstruction* instr) {
 using AllToAllExchangeKey = std::tuple<GpuCliqueKey, RunId, uint64_t>;
 
 absl::Status RunMemCpyAllToAll(
-    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
-    se::Stream& stream, Communicator& comm,
-    absl::Span<const se::DeviceAddressBase> destinations,
+    bool has_split_dimension, absl::Span<const se::DeviceAddressBase> sources,
+    se::Stream& stream, absl::Span<const se::DeviceAddressBase> destinations,
     const AllToAllExchangeKey& key, RankId rank, se::Event* before,
     se::Event* after, absl::Span<se::Event* const> peer_before,
     absl::Span<se::Event* const> peer_after);
@@ -169,10 +168,13 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
         std::vector<DeviceBufferPair> device_buffers,
         ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
                                config_.config.operand_element_type));
-    AllToAllPeerDestinations local{
-        static_cast<int32_t>(rank->value()), {}, state->before.get(),
-        state->after.get()};
+    AllToAllPeerDestinations local{static_cast<int32_t>(rank->value()),
+                                   {},
+                                   state->before.get(),
+                                   state->after.get(),
+                                   {}};
     local.by_sender.reserve(num_ranks);
+    local.by_receiver.reserve(num_ranks);
     if (config_.has_split_dimension) {
       TF_RET_CHECK(device_buffers.size() == 1);
       const auto& buffer = device_buffers.front();
@@ -182,11 +184,14 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
         local.by_sender.push_back(GpuCollectives::Slice(
             buffer.destination_buffer, buffer.element_type, sender * count,
             count));
+        local.by_receiver.push_back(GpuCollectives::Slice(
+            buffer.source_buffer, buffer.element_type, sender * count, count));
       }
     } else {
       TF_RET_CHECK(device_buffers.size() == num_ranks);
       for (const auto& buffer : device_buffers) {
         local.by_sender.push_back(buffer.destination_buffer);
+        local.by_receiver.push_back(buffer.source_buffer);
       }
     }
 
@@ -196,16 +201,19 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
         auto receivers,
         Rendezvous<std::vector<AllToAllPeerDestinations>>(
             "memcpy all-to-all address population", key, local, num_ranks,
-            [](absl::Span<const AllToAllPeerDestinations* const> values) {
+            [](absl::Span<const AllToAllPeerDestinations* const> values)
+                -> absl::StatusOr<std::vector<AllToAllPeerDestinations>> {
               std::vector<AllToAllPeerDestinations> result;
               result.reserve(values.size());
               for (const auto* value : values) {
                 result.push_back(*value);
               }
+              ABSL_RETURN_IF_ERROR(ValidateAllToAllPeerExchange(result));
               return result;
             }));
     ABSL_ASSIGN_OR_RETURN(auto peer_plan,
                           MakeAllToAllPeerPlan(*receivers, rank->value()));
+    state->send_slices = std::move(local.by_receiver);
     state->receive_pointer_map = std::move(peer_plan.destinations);
     state->peer_before = std::move(peer_plan.before);
     state->peer_after = std::move(peer_plan.after);
@@ -217,11 +225,6 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
                                           const GpuCliqueKey& clique_key,
                                           se::Stream& stream,
                                           Communicator& comm) {
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<DeviceBufferPair> device_buffers,
-      ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
-                             config_.config.operand_element_type));
-
   if (IsAllReplicasLocal(params.collective_params->local_device_count,
                          config_.config.replica_groups,
                          config_.config.group_mode) &&
@@ -237,11 +240,16 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
     TF_RET_CHECK(rank.has_value());
     const AllToAllExchangeKey key{clique_key, params.collective_params->run_id,
                                  thunk_info().thunk_id.value()};
-    return RunMemCpyAllToAll(
-        config_.has_split_dimension, device_buffers, stream, comm,
-        state->receive_pointer_map, key, *rank, state->before.get(),
-        state->after.get(), state->peer_before, state->peer_after);
+    return RunMemCpyAllToAll(config_.has_split_dimension, state->send_slices,
+                             stream, state->receive_pointer_map, key, *rank,
+                             state->before.get(), state->after.get(),
+                             state->peer_before, state->peer_after);
   }
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<DeviceBufferPair> device_buffers,
+      ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
+                             config_.config.operand_element_type));
+
   return xla::gpu::RunAllToAll(config_.has_split_dimension, device_buffers,
                                stream, comm);
 }
@@ -380,50 +388,27 @@ absl::Status SyncProgress(absl::string_view name, bool after,
 }
 
 absl::Status RunMemCpyAllToAll(
-    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
-    se::Stream& stream, Communicator& comm,
-    absl::Span<const se::DeviceAddressBase> destinations,
+    bool has_split_dimension, absl::Span<const se::DeviceAddressBase> sources,
+    se::Stream& stream, absl::Span<const se::DeviceAddressBase> destinations,
     const AllToAllExchangeKey& key, RankId rank, se::Event* before,
     se::Event* after, absl::Span<se::Event* const> peer_before,
     absl::Span<se::Event* const> peer_after) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing mem-copy-all-to-all";
-  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());
-  TF_RET_CHECK(destinations.size() == num_ranks);
+  const int64_t num_ranks = destinations.size();
+  TF_RET_CHECK(num_ranks > 0 && sources.size() == destinations.size());
   ABSL_RETURN_IF_ERROR(SyncProgress("before memcpy all-to-all", false, key,
                                     num_ranks, stream, before, peer_before));
-
-  // AllToAll can operate in two modes. Either it specifies a split dimension,
-  // in which case inputs are split and outputs concatenated in that dimension
-  // (here, we only support dimension 0), or it takes a list of inputs
-  // and produces a tuple of outputs.
-  if (has_split_dimension) {
-    for (DeviceBufferPair& buffer : buffers) {
-      TF_RET_CHECK(buffer.element_count % num_ranks == 0)
-          << "Buffer was not an exact multiple of the number of participants.";
-      size_t chunk_element_count = buffer.element_count / num_ranks;
-
-      for (int peer = 0; peer < num_ranks; ++peer) {
-        se::DeviceAddressBase send_slice = GpuCollectives::Slice(
-            buffer.source_buffer, buffer.element_type,
-            peer * chunk_element_count, chunk_element_count);
-        se::DeviceAddressBase dst_addr = destinations[peer];
-        ABSL_RETURN_IF_ERROR(
-            stream.MemcpyD2D(&dst_addr, send_slice, send_slice.size()));
-      }
+  for (int64_t peer = 0; peer < num_ranks; ++peer) {
+    // Preserve the split path's rank order and the tuple path's rotation.
+    const int64_t index =
+        has_split_dimension ? peer : (rank.value() + peer) % num_ranks;
+    const auto& source = sources[index];
+    if (source.size() == 0) {
+      continue;
     }
-  } else {
-    TF_RET_CHECK(buffers.size() == num_ranks)
-        << "Number of inputs didn't match the number of participants.";
-
-    for (int peer = 0; peer < num_ranks; ++peer) {
-      auto buffer_idx = (rank.value() + peer) % num_ranks;
-      // double buffer, exchange data with peer
-      se::DeviceAddressBase dst_addr = destinations[buffer_idx];
-      ABSL_RETURN_IF_ERROR(
-          stream.MemcpyD2D(&dst_addr, buffers[buffer_idx].source_buffer,
-                           buffers[buffer_idx].source_buffer.size()));
-    }
+    auto destination = destinations[index];
+    ABSL_RETURN_IF_ERROR(stream.MemcpyD2D(&destination, source, source.size()));
   }
 
   ABSL_RETURN_IF_ERROR(SyncProgress("after memcpy all-to-all", true, key,

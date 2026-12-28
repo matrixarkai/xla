@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/device_address.h"
@@ -33,6 +34,7 @@ struct AllToAllPeerDestinations {
   std::vector<stream_executor::DeviceAddressBase> by_sender;
   stream_executor::Event* before;
   stream_executor::Event* after;
+  std::vector<stream_executor::DeviceAddressBase> by_receiver;
 };
 
 struct AllToAllPeerPlan {
@@ -40,6 +42,10 @@ struct AllToAllPeerPlan {
   std::vector<stream_executor::Event*> before;
   std::vector<stream_executor::Event*> after;
 };
+
+// Validates the entire exchange before any rank can submit copies.
+absl::Status ValidateAllToAllPeerExchange(
+    absl::Span<const AllToAllPeerDestinations> participants);
 
 absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(
     absl::Span<const AllToAllPeerDestinations> receivers, int32_t sender);
