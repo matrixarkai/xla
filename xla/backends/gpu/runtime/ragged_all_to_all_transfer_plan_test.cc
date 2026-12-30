@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -122,6 +123,49 @@ TEST(RaggedPayloadPlanTest, RejectsNegativeAndOverflowingRanges) {
                 .status()
                 .code(),
             absl::StatusCode::kInvalidArgument);
+}
+
+TEST(RaggedPutPlanTest, ProducesWindowRelativeOffsetsAndPeerSignalCounts) {
+  const int64_t source[] = {1, -1, 2, 0};
+  const int64_t destination[] = {4, -1, 1, 0};
+  const int64_t send[] = {2, 0, 3, 1};
+  const int64_t recv[] = {0, 1, 4, 0};
+  const auto plan = BuildRaggedPutPlan(2, {8, 64, 64, 32, 96}, source, send,
+                                       destination, recv);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_EQ(plan->puts.size(), 3);
+  EXPECT_EQ(plan->puts[0].peer, 0);
+  EXPECT_EQ(plan->puts[0].source_offset, 8);
+  EXPECT_EQ(plan->puts[0].destination_offset, 64);
+  EXPECT_EQ(plan->puts[0].bytes, 16);
+  EXPECT_EQ(plan->puts[1].peer, 1);
+  EXPECT_EQ(plan->puts[1].destination_offset, 40);
+  EXPECT_EQ(plan->puts[2].bytes, 8);
+  EXPECT_EQ(plan->expected_signals, (std::vector<int>{1, 1}));
+}
+
+TEST(RaggedPutPlanTest, RejectsOutOfBoundsPutBeforeSubmission) {
+  const int64_t zero[] = {0};
+  const int64_t one[] = {1};
+  EXPECT_FALSE(
+      BuildRaggedPutPlan(1, {8, 8, 8, 8, 16}, one, one, zero, zero).ok());
+  EXPECT_FALSE(
+      BuildRaggedPutPlan(1, {8, 8, 8, 8, 16}, zero, one, one, zero).ok());
+  EXPECT_FALSE(
+      BuildRaggedPutPlan(1, {8, 8, 8, 9, 16}, zero, one, zero, zero).ok());
+  EXPECT_FALSE(BuildRaggedPutPlan(1, {8, 8, 8, UINT64_MAX, UINT64_MAX}, zero,
+                                  one, zero, zero)
+                   .ok());
+}
+
+TEST(RaggedPutPlanTest, ZeroWidthRowsDoNotIssuePutsOrWaitForSignals) {
+  const int64_t zero[] = {0};
+  const int64_t one[] = {1};
+  const auto plan =
+      BuildRaggedPutPlan(1, {0, 0, 0, 0, 0}, zero, one, zero, one);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_TRUE(plan->puts.empty());
+  EXPECT_EQ(plan->expected_signals, (std::vector<int>{0}));
 }
 
 }  // namespace

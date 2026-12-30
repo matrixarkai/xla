@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_RUNTIME_RAGGED_ALL_TO_ALL_TRANSFER_PLAN_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
@@ -45,6 +46,35 @@ absl::StatusOr<RaggedPayloadPlan> BuildRaggedPayloadPlan(
     uint64_t output_elements, absl::Span<const int64_t> input_offsets,
     absl::Span<const int64_t> send_sizes,
     absl::Span<const int64_t> local_output_offsets,
+    absl::Span<const int64_t> recv_sizes);
+
+// Source offsets are relative to the input slice. Destination offsets are
+// relative to the symmetric window and include the output slice base.
+struct RaggedPut {
+  int32_t peer;
+  uint64_t source_offset;
+  uint64_t destination_offset;
+  uint64_t bytes;
+};
+
+struct RaggedPutPlan {
+  absl::InlinedVector<RaggedPut, 16> puts;
+  std::vector<int> expected_signals;
+};
+
+struct RaggedPutBuffers {
+  uint64_t row_bytes;
+  uint64_t input_bytes;
+  uint64_t output_bytes;
+  uint64_t output_base;
+  uint64_t window_bytes;
+};
+
+absl::StatusOr<RaggedPutPlan> BuildRaggedPutPlan(
+    int32_t num_ranks, RaggedPutBuffers buffers,
+    absl::Span<const int64_t> input_offsets,
+    absl::Span<const int64_t> send_sizes,
+    absl::Span<const int64_t> remote_output_offsets,
     absl::Span<const int64_t> recv_sizes);
 
 }  // namespace xla::gpu
