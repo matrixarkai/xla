@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -87,6 +88,78 @@ absl::StatusOr<RaggedPayloadPlan> BuildRaggedPayloadPlan(
           plan, RaggedPayloadTransfer::Kind::kRecv, peer, update,
           local_output_offsets[index], recv_sizes[index], row_elements,
           output_elements));
+    }
+  }
+  return plan;
+}
+
+absl::StatusOr<RaggedPutPlan> BuildRaggedPutPlan(
+    int32_t num_ranks, RaggedPutBuffers buffers,
+    absl::Span<const int64_t> input_offsets,
+    absl::Span<const int64_t> send_sizes,
+    absl::Span<const int64_t> remote_output_offsets,
+    absl::Span<const int64_t> recv_sizes) {
+  const size_t updates = input_offsets.size();
+  if (num_ranks <= 0 || updates % num_ranks != 0 ||
+      send_sizes.size() != updates || remote_output_offsets.size() != updates ||
+      recv_sizes.size() != updates) {
+    return absl::InvalidArgumentError(
+        "RaggedAllToAll put metadata has inconsistent lengths");
+  }
+  if (buffers.output_base > buffers.window_bytes ||
+      buffers.output_bytes > buffers.window_bytes - buffers.output_base) {
+    return absl::InvalidArgumentError(
+        "RaggedAllToAll output is outside the symmetric window");
+  }
+
+  RaggedPutPlan plan;
+  plan.expected_signals.resize(num_ranks);
+  const uint64_t row_bytes = buffers.row_bytes;
+  const size_t per_peer = updates / num_ranks;
+  // Request one signal for each nonempty receive. Use the same byte geometry
+  // as the puts so a zero-width row cannot introduce an unmatched wait.
+  for (int32_t peer = 0; peer < num_ranks; ++peer) {
+    for (size_t update = 0; update < per_peer; ++update) {
+      const size_t index = peer * per_peer + update;
+      const int64_t send = send_sizes[index];
+      const int64_t recv = recv_sizes[index];
+      if (send < 0 || recv < 0) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("RaggedAllToAll has a negative put count: peer=", peer,
+                         ", update=", update));
+      }
+      if (row_bytes == 0) {
+        continue;
+      }
+      if (recv != 0) {
+        if (plan.expected_signals[peer] == std::numeric_limits<int>::max()) {
+          return absl::InvalidArgumentError(
+              "RaggedAllToAll has too many receive signals for one peer");
+        }
+        ++plan.expected_signals[peer];
+      }
+      if (send == 0) {
+        continue;
+      }
+
+      const int64_t source = input_offsets[index];
+      const int64_t destination = remote_output_offsets[index];
+      const uint64_t input_rows = buffers.input_bytes / row_bytes;
+      const uint64_t output_rows = buffers.output_bytes / row_bytes;
+      const uint64_t count = send;
+      if (source < 0 || destination < 0 ||
+          static_cast<uint64_t>(source) > input_rows ||
+          count > input_rows - static_cast<uint64_t>(source) ||
+          static_cast<uint64_t>(destination) > output_rows ||
+          count > output_rows - static_cast<uint64_t>(destination)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "RaggedAllToAll put is outside its buffer: peer=", peer,
+            ", update=", update));
+      }
+      plan.puts.push_back(
+          {peer, static_cast<uint64_t>(source) * row_bytes,
+           buffers.output_base + static_cast<uint64_t>(destination) * row_bytes,
+           count * row_bytes});
     }
   }
   return plan;

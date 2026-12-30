@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
@@ -89,6 +89,7 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
 
 namespace xla {
 namespace gpu {
@@ -503,57 +504,45 @@ absl::Status RunNcclFallbackRaggedAllToAll(
   if (use_put_path) {
     XLA_VLOG_DEVICE(3, device_ordinal)
         << "RunFallbackNcclRaggedAllToAll: using Put+Signal path";
-    PrimitiveType element_type = buffers[0].element_type;
-    int64_t element_byte_width = primitive_util::ByteWidth(element_type);
-    se::DeviceAddressBase input_buffer = buffers[0].source_buffer;
-
-    // WaitSignal observes puts sent by `peer` to this rank, so its op_cnt must
-    // be the number of nonzero receives expected from that peer.
-    std::vector<int> puts_from_peer(num_ranks, 0);
-    for (int peer = 0; peer < num_ranks; ++peer) {
-      for (int64_t i = 0; i < num_updates_per_replica; ++i) {
-        const int64_t idx = peer * num_updates_per_replica + i;
-        puts_from_peer[peer] += recv_sizes[idx] != 0;
-      }
-    }
-
-    Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-      for (int peer = 0; peer < num_ranks; ++peer) {
-        for (int64_t i = 0; i < num_updates_per_replica; ++i) {
-          const int64_t idx = peer * num_updates_per_replica + i;
-          const int64_t send_count = send_sizes[idx] * ragged_row_element_size;
-
-          // Skip zero-size sends: NCCL still pays ~12 us per LaunchPut even
-          // at count=0, causing O(n_devices) cost for sparse neighbor patterns.
-          if (send_count == 0) continue;
-
-          const se::DeviceAddressBase send_slice = GpuCollectives::Slice(
-              input_buffer, element_type,
-              input_offsets[idx] * ragged_row_element_size, send_count);
-
-          const size_t byte_offset =
-              output_base_offset + output_offsets[idx] *
-                                       ragged_row_element_size *
-                                       element_byte_width;
-          const size_t byte_count = send_count * element_byte_width;
-
+    const uint64_t element_bytes =
+        primitive_util::ByteWidth(buffers[0].element_type);
+    const auto& input_buffer = buffers[0].source_buffer;
+    const auto& output_buffer = buffers[1].destination_buffer;
+    TF_RET_CHECK(ragged_row_element_size >= 0 &&
+                 static_cast<uint64_t>(ragged_row_element_size) <=
+                     std::numeric_limits<uint64_t>::max() / element_bytes);
+    ABSL_ASSIGN_OR_RETURN(
+        RaggedPutPlan plan,
+        BuildRaggedPutPlan(
+            num_ranks,
+            {ragged_row_element_size * element_bytes, input_buffer.size(),
+             output_buffer.size(), output_base_offset,
+             output_symmetric_memory->addr().size()},
+            absl::MakeConstSpan(input_offsets, num_total_updates),
+            absl::MakeConstSpan(send_sizes, num_total_updates),
+            absl::MakeConstSpan(output_offsets, num_total_updates),
+            absl::MakeConstSpan(recv_sizes, num_total_updates)));
+    if (!plan.puts.empty()) {
+      Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
+        for (const RaggedPut& put : plan.puts) {
           ABSL_RETURN_IF_ERROR(gpu_comm->LaunchPut(
-              send_slice, output_symmetric_memory, byte_offset, byte_count,
-              RankId(peer), GpuCollectives::On(stream)));
+              input_buffer.GetByteSlice(put.source_offset, put.bytes),
+              output_symmetric_memory, put.destination_offset, put.bytes,
+              RankId(put.peer), GpuCollectives::On(stream)));
         }
-      }
-      return absl::OkStatus();
-    });
-    ABSL_RETURN_IF_ERROR(future.Await());
+        return absl::OkStatus();
+      });
+      ABSL_RETURN_IF_ERROR(future.Await());
+    }
 
     GpuSignalDesc signal_desc(/*sig_idx=*/0, /*ctx=*/0);
     for (int peer = 0; peer < num_ranks; ++peer) {
-      if (puts_from_peer[peer] == 0) continue;
-      ABSL_RETURN_IF_ERROR(comm.WaitSignal(RankId(peer),
-                                           /*op_cnt=*/puts_from_peer[peer],
-                                           signal_desc,
-                                           GpuCollectives::On(stream))
-                               .Await());
+      if (plan.expected_signals[peer] == 0) continue;
+      ABSL_RETURN_IF_ERROR(
+          comm.WaitSignal(RankId(peer),
+                          /*op_cnt=*/plan.expected_signals[peer], signal_desc,
+                          GpuCollectives::On(stream))
+              .Await());
     }
 
     return absl::OkStatus();
