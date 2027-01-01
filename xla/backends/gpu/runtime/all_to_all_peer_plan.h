@@ -37,18 +37,22 @@ struct AllToAllPeerDestinations {
   std::vector<stream_executor::DeviceAddressBase> by_receiver;
 };
 
-struct AllToAllPeerPlan {
-  std::vector<stream_executor::DeviceAddressBase> destinations;
+struct AllToAllPeerCopy {
+  stream_executor::DeviceAddressBase source;
+  stream_executor::DeviceAddressBase destination;
+};
+
+// One immutable schedule per run. Each rank owns its events through its
+// execution state and submits only its own copy list.
+struct AllToAllPeerSchedule {
+  std::vector<std::vector<AllToAllPeerCopy>> copies;
   std::vector<stream_executor::Event*> before;
   std::vector<stream_executor::Event*> after;
 };
 
-// Validates the entire exchange before any rank can submit copies.
-absl::Status ValidateAllToAllPeerExchange(
-    absl::Span<const AllToAllPeerDestinations> participants);
-
-absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(
-    absl::Span<const AllToAllPeerDestinations> receivers, int32_t sender);
+absl::StatusOr<AllToAllPeerSchedule> BuildAllToAllPeerSchedule(
+    absl::Span<const AllToAllPeerDestinations* const> participants,
+    bool rotate_by_sender);
 
 }  // namespace xla::gpu
 

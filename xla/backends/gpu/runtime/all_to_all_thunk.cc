@@ -74,12 +74,10 @@ AllToAllConfig GetAllToAllConfig(const HloAllToAllInstruction* instr) {
 
 using AllToAllExchangeKey = std::tuple<GpuCliqueKey, RunId, uint64_t>;
 
-absl::Status RunMemCpyAllToAll(
-    bool has_split_dimension, absl::Span<const se::DeviceAddressBase> sources,
-    se::Stream& stream, absl::Span<const se::DeviceAddressBase> destinations,
-    const AllToAllExchangeKey& key, RankId rank, se::Event* before,
-    se::Event* after, absl::Span<se::Event* const> peer_before,
-    absl::Span<se::Event* const> peer_after);
+absl::Status RunMemCpyAllToAll(const AllToAllPeerSchedule& schedule,
+                               se::Stream& stream,
+                               const AllToAllExchangeKey& key, RankId rank,
+                               se::Event* before, se::Event* after);
 
 }  // namespace
 
@@ -198,25 +196,13 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
     const AllToAllExchangeKey key{clique_key, params.collective_params->run_id,
                                  thunk_info().thunk_id.value()};
     ABSL_ASSIGN_OR_RETURN(
-        auto receivers,
-        Rendezvous<std::vector<AllToAllPeerDestinations>>(
-            "memcpy all-to-all address population", key, local, num_ranks,
-            [](absl::Span<const AllToAllPeerDestinations* const> values)
-                -> absl::StatusOr<std::vector<AllToAllPeerDestinations>> {
-              std::vector<AllToAllPeerDestinations> result;
-              result.reserve(values.size());
-              for (const auto* value : values) {
-                result.push_back(*value);
-              }
-              ABSL_RETURN_IF_ERROR(ValidateAllToAllPeerExchange(result));
-              return result;
+        state->schedule,
+        Rendezvous<AllToAllPeerSchedule>(
+            "memcpy all-to-all schedule", key, local, num_ranks,
+            [rotate = !config_.has_split_dimension](
+                absl::Span<const AllToAllPeerDestinations* const> values) {
+              return BuildAllToAllPeerSchedule(values, rotate);
             }));
-    ABSL_ASSIGN_OR_RETURN(auto peer_plan,
-                          MakeAllToAllPeerPlan(*receivers, rank->value()));
-    state->send_slices = std::move(local.by_receiver);
-    state->receive_pointer_map = std::move(peer_plan.destinations);
-    state->peer_before = std::move(peer_plan.before);
-    state->peer_after = std::move(peer_plan.after);
   }
   return absl::OkStatus();
 }
@@ -240,10 +226,9 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
     TF_RET_CHECK(rank.has_value());
     const AllToAllExchangeKey key{clique_key, params.collective_params->run_id,
                                  thunk_info().thunk_id.value()};
-    return RunMemCpyAllToAll(config_.has_split_dimension, state->send_slices,
-                             stream, state->receive_pointer_map, key, *rank,
-                             state->before.get(), state->after.get(),
-                             state->peer_before, state->peer_after);
+    TF_RET_CHECK(state->schedule != nullptr);
+    return RunMemCpyAllToAll(*state->schedule, stream, key, *rank,
+                             state->before.get(), state->after.get());
   }
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DeviceBufferPair> device_buffers,
@@ -387,34 +372,24 @@ absl::Status SyncProgress(absl::string_view name, bool after,
   return absl::OkStatus();
 }
 
-absl::Status RunMemCpyAllToAll(
-    bool has_split_dimension, absl::Span<const se::DeviceAddressBase> sources,
-    se::Stream& stream, absl::Span<const se::DeviceAddressBase> destinations,
-    const AllToAllExchangeKey& key, RankId rank, se::Event* before,
-    se::Event* after, absl::Span<se::Event* const> peer_before,
-    absl::Span<se::Event* const> peer_after) {
+absl::Status RunMemCpyAllToAll(const AllToAllPeerSchedule& schedule,
+                               se::Stream& stream,
+                               const AllToAllExchangeKey& key, RankId rank,
+                               se::Event* before, se::Event* after) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing mem-copy-all-to-all";
-  const int64_t num_ranks = destinations.size();
-  TF_RET_CHECK(num_ranks > 0 && sources.size() == destinations.size());
+  const int64_t num_ranks = schedule.copies.size();
+  TF_RET_CHECK(rank.value() < num_ranks);
   ABSL_RETURN_IF_ERROR(SyncProgress("before memcpy all-to-all", false, key,
-                                    num_ranks, stream, before, peer_before));
-  for (int64_t peer = 0; peer < num_ranks; ++peer) {
-    // Preserve the split path's rank order and the tuple path's rotation.
-    const int64_t index =
-        has_split_dimension ? peer : (rank.value() + peer) % num_ranks;
-    const auto& source = sources[index];
-    if (source.size() == 0) {
-      continue;
-    }
-    auto destination = destinations[index];
-    ABSL_RETURN_IF_ERROR(stream.MemcpyD2D(&destination, source, source.size()));
+                                    num_ranks, stream, before,
+                                    schedule.before));
+  for (const auto& copy : schedule.copies[rank.value()]) {
+    auto destination = copy.destination;
+    ABSL_RETURN_IF_ERROR(
+        stream.MemcpyD2D(&destination, copy.source, copy.source.size()));
   }
-
-  ABSL_RETURN_IF_ERROR(SyncProgress("after memcpy all-to-all", true, key,
-                                    num_ranks, stream, after, peer_after));
-
-  return absl::OkStatus();
+  return SyncProgress("after memcpy all-to-all", true, key, num_ranks, stream,
+                      after, schedule.after);
 }
 
 }  // namespace

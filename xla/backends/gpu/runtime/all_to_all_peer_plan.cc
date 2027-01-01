@@ -24,28 +24,41 @@ limitations under the License.
 
 namespace xla::gpu {
 
-absl::Status ValidateAllToAllPeerExchange(
-    absl::Span<const AllToAllPeerDestinations> participants) {
+absl::StatusOr<AllToAllPeerSchedule> BuildAllToAllPeerSchedule(
+    absl::Span<const AllToAllPeerDestinations* const> participants,
+    bool rotate_by_sender) {
   const int64_t ranks = participants.size();
   if (ranks == 0) {
     return absl::InvalidArgumentError(
         "All-to-all exchange has no participants");
   }
   std::vector<const AllToAllPeerDestinations*> by_rank(ranks, nullptr);
-  for (const auto& participant : participants) {
-    const int32_t rank = participant.receiver;
+  AllToAllPeerSchedule schedule;
+  schedule.copies.resize(ranks);
+  schedule.before.resize(ranks);
+  schedule.after.resize(ranks);
+  for (const auto* participant : participants) {
+    if (participant == nullptr) {
+      return absl::InvalidArgumentError("All-to-all participant is missing");
+    }
+    const auto rank = participant->receiver;
     if (rank < 0 || rank >= ranks || by_rank[rank] != nullptr ||
-        participant.by_sender.size() != participants.size() ||
-        participant.by_receiver.size() != participants.size() ||
-        participant.before == nullptr || participant.after == nullptr ||
-        participant.before == participant.after) {
+        participant->by_sender.size() != participants.size() ||
+        participant->by_receiver.size() != participants.size() ||
+        participant->before == nullptr || participant->after == nullptr ||
+        participant->before == participant->after) {
       return absl::InvalidArgumentError(
           "All-to-all exchange returned invalid participant metadata");
     }
-    by_rank[rank] = &participant;
+    by_rank[rank] = participant;
+    schedule.before[rank] = participant->before;
+    schedule.after[rank] = participant->after;
   }
   for (int64_t sender = 0; sender < ranks; ++sender) {
-    for (int64_t receiver = 0; receiver < ranks; ++receiver) {
+    auto& copies = schedule.copies[sender];
+    for (int64_t index = 0; index < ranks; ++index) {
+      const int64_t receiver =
+          rotate_by_sender ? (sender + index) % ranks : index;
       const auto& source = by_rank[sender]->by_receiver[receiver];
       const auto& destination = by_rank[receiver]->by_sender[sender];
       if (source.size() != destination.size() ||
@@ -55,35 +68,12 @@ absl::Status ValidateAllToAllPeerExchange(
             "All-to-all peer copy has incompatible source and destination "
             "buffers");
       }
+      if (source.size() != 0) {
+        copies.push_back({source, destination});
+      }
     }
   }
-  return absl::OkStatus();
-}
-
-absl::StatusOr<AllToAllPeerPlan> MakeAllToAllPeerPlan(
-    absl::Span<const AllToAllPeerDestinations> receivers, int32_t sender) {
-  const int64_t ranks = receivers.size();
-  if (sender < 0 || sender >= ranks) {
-    return absl::InvalidArgumentError("All-to-all sender rank is out of range");
-  }
-  AllToAllPeerPlan plan;
-  plan.destinations.resize(ranks);
-  plan.before.resize(ranks, nullptr);
-  plan.after.resize(ranks, nullptr);
-  for (const auto& receiver : receivers) {
-    const int32_t rank = receiver.receiver;
-    if (rank < 0 || rank >= ranks ||
-        static_cast<int64_t>(receiver.by_sender.size()) != ranks ||
-        receiver.before == nullptr || receiver.after == nullptr ||
-        receiver.before == receiver.after || plan.before[rank] != nullptr) {
-      return absl::InvalidArgumentError(
-          "All-to-all exchange returned invalid receiver metadata");
-    }
-    plan.destinations[rank] = receiver.by_sender[sender];
-    plan.before[rank] = receiver.before;
-    plan.after[rank] = receiver.after;
-  }
-  return plan;
+  return schedule;
 }
 
 }  // namespace xla::gpu
