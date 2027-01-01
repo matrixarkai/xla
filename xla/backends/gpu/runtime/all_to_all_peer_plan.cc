@@ -76,4 +76,28 @@ absl::StatusOr<AllToAllPeerSchedule> BuildAllToAllPeerSchedule(
   return schedule;
 }
 
+absl::StatusOr<AllToAllPeerPhase> MergeAllToAllPeerProgress(
+    absl::Span<const AllToAllPeerProgress* const> participants) {
+  const int64_t ranks = participants.size();
+  std::vector<const AllToAllPeerProgress*> by_rank(ranks, nullptr);
+  for (const auto* participant : participants) {
+    if (participant == nullptr || participant->rank < 0 ||
+        participant->rank >= ranks || by_rank[participant->rank] != nullptr ||
+        (participant->status.ok() && !participant->event_recorded)) {
+      return absl::InvalidArgumentError(
+          "All-to-all exchange returned invalid phase progress");
+    }
+    by_rank[participant->rank] = participant;
+  }
+  AllToAllPeerPhase phase;
+  phase.recorded_ranks.reserve(ranks);
+  for (const auto* participant : by_rank) {
+    phase.status.Update(participant->status);
+    if (participant->event_recorded) {
+      phase.recorded_ranks.push_back(participant->rank);
+    }
+  }
+  return phase;
+}
+
 }  // namespace xla::gpu

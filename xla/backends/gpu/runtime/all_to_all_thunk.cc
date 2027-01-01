@@ -355,21 +355,29 @@ absl::Status RunAllToAll(bool has_split_dimension,
 
 namespace {
 
-// Syncs one phase without mixing concurrent runs or reusing the event from
-// the other phase of the collective.
-absl::Status SyncProgress(absl::string_view name, bool after,
-                          const AllToAllExchangeKey& key, int64_t num_ranks,
-                          se::Stream& stream, se::Event* event,
-                          absl::Span<se::Event* const> events) {
-  ABSL_RETURN_IF_ERROR(stream.RecordEvent(event));
-  ABSL_RETURN_IF_ERROR(Rendezvous(name, std::tuple_cat(key, std::tuple{after}),
-                                  num_ranks));
-
-  // Wait for all devices to reach the corresponding events.
-  for (se::Event* e : events) {
-    ABSL_RETURN_IF_ERROR(stream.WaitFor(e));
+absl::Status FinishPeerCopies(const AllToAllExchangeKey& key, RankId rank,
+                              se::Stream& stream, se::Event* event,
+                              absl::Span<se::Event* const> events,
+                              absl::Status local_status) {
+  const absl::Status record = stream.RecordEvent(event);
+  local_status.Update(record);
+  if (!record.ok()) {
+    // Earlier copies may already have been enqueued. If no event could be
+    // recorded, attempt to drain this stream before publishing the failure.
+    local_status.Update(stream.BlockHostUntilDone());
   }
-  return absl::OkStatus();
+  const AllToAllPeerProgress local{rank.value(), std::move(local_status),
+                                   record.ok()};
+  ABSL_ASSIGN_OR_RETURN(
+      auto result,
+      Rendezvous<AllToAllPeerPhase>(
+          "after memcpy all-to-all", std::tuple_cat(key, std::tuple{true}),
+          local, events.size(), MergeAllToAllPeerProgress));
+  absl::Status status = result->status;
+  for (int64_t peer : result->recorded_ranks) {
+    status.Update(stream.WaitFor(events[peer]));
+  }
+  return status;
 }
 
 absl::Status RunMemCpyAllToAll(const AllToAllPeerSchedule& schedule,
@@ -380,16 +388,32 @@ absl::Status RunMemCpyAllToAll(const AllToAllPeerSchedule& schedule,
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing mem-copy-all-to-all";
   const int64_t num_ranks = schedule.copies.size();
   TF_RET_CHECK(rank.value() < num_ranks);
-  ABSL_RETURN_IF_ERROR(SyncProgress("before memcpy all-to-all", false, key,
-                                    num_ranks, stream, before,
-                                    schedule.before));
+  // A recording failure is shared by the before rendezvous. A failure to
+  // enqueue an event wait is local, so the affected rank must still join
+  // the after rendezvous to avoid stranding its peers.
+  const absl::Status before_record = stream.RecordEvent(before);
+  const AllToAllPeerProgress ready{rank.value(), before_record,
+                                   before_record.ok()};
+  ABSL_ASSIGN_OR_RETURN(
+      auto before_phase,
+      Rendezvous<AllToAllPeerPhase>(
+          "before memcpy all-to-all", std::tuple_cat(key, std::tuple{false}),
+          ready, num_ranks, MergeAllToAllPeerProgress));
+  ABSL_RETURN_IF_ERROR(before_phase->status);
+  absl::Status submitted;
+  for (int64_t peer : before_phase->recorded_ranks) {
+    submitted.Update(stream.WaitFor(schedule.before[peer]));
+  }
   for (const auto& copy : schedule.copies[rank.value()]) {
+    if (!submitted.ok()) {
+      break;
+    }
     auto destination = copy.destination;
-    ABSL_RETURN_IF_ERROR(
+    submitted.Update(
         stream.MemcpyD2D(&destination, copy.source, copy.source.size()));
   }
-  return SyncProgress("after memcpy all-to-all", true, key, num_ranks, stream,
-                      after, schedule.after);
+  return FinishPeerCopies(key, rank, stream, after, schedule.after,
+                          std::move(submitted));
 }
 
 }  // namespace
