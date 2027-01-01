@@ -93,5 +93,26 @@ TEST(AllToAllPeerScheduleTest, RejectsInvalidParticipantMetadata) {
   EXPECT_FALSE(BuildAllToAllPeerSchedule(arrivals, true).ok());
 }
 
+TEST(AllToAllPeerPhaseTest, ChoosesRankOrderedFailureAndKeepsRecordedEvents) {
+  const AllToAllPeerProgress zero{0, absl::OkStatus(), true};
+  const AllToAllPeerProgress one{1, absl::InternalError("copy failed"), true};
+  const AllToAllPeerProgress two{2, absl::UnavailableError("event failed"),
+                                 false};
+  const AllToAllPeerProgress* shuffled[] = {&two, &one, &zero};
+  const auto phase = MergeAllToAllPeerProgress(shuffled);
+  ASSERT_TRUE(phase.ok()) << phase.status();
+  EXPECT_EQ(phase->status, one.status);
+  EXPECT_EQ(phase->recorded_ranks, (std::vector<int64_t>{0, 1}));
+}
+
+TEST(AllToAllPeerPhaseTest, ChecksMalformedProgress) {
+  const AllToAllPeerProgress zero{0, absl::OkStatus(), true};
+  const AllToAllPeerProgress missing_event{1, absl::OkStatus(), false};
+  const AllToAllPeerProgress* arrivals[] = {&zero, &missing_event};
+  EXPECT_FALSE(MergeAllToAllPeerProgress(arrivals).ok());
+  arrivals[1] = &zero;
+  EXPECT_FALSE(MergeAllToAllPeerProgress(arrivals).ok());
+}
+
 }  // namespace
 }  // namespace xla::gpu

@@ -54,6 +54,22 @@ absl::StatusOr<AllToAllPeerSchedule> BuildAllToAllPeerSchedule(
     absl::Span<const AllToAllPeerDestinations* const> participants,
     bool rotate_by_sender);
 
+struct AllToAllPeerProgress {
+  int64_t rank;
+  absl::Status status;
+  bool event_recorded;
+};
+
+struct AllToAllPeerPhase {
+  absl::Status status;
+  // Ranks whose events must be waited on, even when a peer failed after
+  // enqueueing some work.
+  std::vector<int64_t> recorded_ranks;
+};
+
+absl::StatusOr<AllToAllPeerPhase> MergeAllToAllPeerProgress(
+    absl::Span<const AllToAllPeerProgress* const> participants);
+
 }  // namespace xla::gpu
 
 #endif  // XLA_BACKENDS_GPU_RUNTIME_ALL_TO_ALL_PEER_PLAN_H_
