@@ -28,88 +28,69 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-TEST(AllToAllPeerPlanTest, TransposesThreeWayExchangeInRankOrder) {
-  constexpr int kRanks = 3;
-  std::array<std::array<int, kRanks>, kRanks> buffers{};
-  std::array<stream_executor::Event, kRanks> before, after;
-  std::vector<AllToAllPeerDestinations> receivers;
-  // The order in which participants reach the rendezvous is immaterial.
-  for (int32_t rank : {2, 0, 1}) {
-    AllToAllPeerDestinations receiver{
-        rank, {}, &before[rank], &after[rank], {}};
-    for (int sender = 0; sender < kRanks; ++sender) {
-      receiver.by_sender.emplace_back(&buffers[rank][sender], sizeof(int));
-    }
-    receivers.push_back(std::move(receiver));
-  }
-
-  for (int32_t sender = 0; sender < kRanks; ++sender) {
-    const auto plan = MakeAllToAllPeerPlan(receivers, sender);
-    ASSERT_TRUE(plan.ok()) << plan.status();
-    ASSERT_EQ(plan->destinations.size(), kRanks);
-    ASSERT_EQ(plan->before.size(), kRanks);
-    ASSERT_EQ(plan->after.size(), kRanks);
-    for (int peer = 0; peer < kRanks; ++peer) {
-      EXPECT_EQ(plan->destinations[peer].opaque(), &buffers[peer][sender]);
-      EXPECT_EQ(plan->destinations[peer].size(), sizeof(int));
-      EXPECT_EQ(plan->before[peer], &before[peer]);
-      EXPECT_EQ(plan->after[peer], &after[peer]);
-    }
-  }
-}
-
-TEST(AllToAllPeerPlanTest, RejectsDuplicateRankWrongArityAndMissingEvent) {
-  stream_executor::Event before[2], after[2];
-  std::vector<AllToAllPeerDestinations> receivers{
-      {0,
-       std::vector<stream_executor::DeviceAddressBase>(2),
-       &before[0],
-       &after[0],
-       {}},
-      {1,
-       std::vector<stream_executor::DeviceAddressBase>(2),
-       &before[1],
-       &after[1],
-       {}},
-  };
-  EXPECT_EQ(MakeAllToAllPeerPlan(receivers, -1).status().code(),
-            absl::StatusCode::kInvalidArgument);
-  EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 2).status().code(),
-            absl::StatusCode::kInvalidArgument);
-
-  receivers[1].receiver = 0;
-  EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
-            absl::StatusCode::kInvalidArgument);
-  receivers[1].receiver = 1;
-  receivers[1].by_sender.pop_back();
-  EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
-            absl::StatusCode::kInvalidArgument);
-  receivers[1].by_sender.emplace_back();
-  receivers[1].after = nullptr;
-  EXPECT_EQ(MakeAllToAllPeerPlan(receivers, 0).status().code(),
-            absl::StatusCode::kInvalidArgument);
-}
-
-TEST(AllToAllPeerPlanTest, ValidatesTransposedCopySizesBeforeLaunch) {
-  stream_executor::Event before[2], after[2];
-  int storage[2][2]{};
+TEST(AllToAllPeerScheduleTest, BuildsSparseRotatedCopiesFromUnorderedRanks) {
   using Address = stream_executor::DeviceAddressBase;
-  const Address first(&storage[0][0], sizeof(int));
-  const Address second(&storage[1][1], sizeof(int));
-  std::vector<AllToAllPeerDestinations> participants{
-      {1, {Address{}, second}, &before[1], &after[1], {Address{}, second}},
-      {0, {first, Address{}}, &before[0], &after[0], {first, Address{}}},
-  };
-  EXPECT_TRUE(ValidateAllToAllPeerExchange(participants).ok());
+  stream_executor::Event before[3], after[3];
+  int send[3][3]{};
+  int recv[3][3]{};
+  // Sender one has three candidates, including a zero-length self copy.
+  AllToAllPeerDestinations zero{
+      0,
+      {Address{}, Address(&recv[0][1], sizeof(int)), Address{}},
+      &before[0],
+      &after[0],
+      {Address{}, Address{}, Address{}}};
+  AllToAllPeerDestinations one{1,
+                               {Address{}, Address{}, Address{}},
+                               &before[1],
+                               &after[1],
+                               {Address(&send[1][0], sizeof(int)), Address{},
+                                Address(&send[1][2], sizeof(int))}};
+  AllToAllPeerDestinations two{
+      2,
+      {Address{}, Address(&recv[2][1], sizeof(int)), Address{}},
+      &before[2],
+      &after[2],
+      {Address{}, Address{}, Address{}}};
+  const AllToAllPeerDestinations* arrivals[] = {&two, &zero, &one};
+  const auto rotated = BuildAllToAllPeerSchedule(arrivals, true);
+  ASSERT_TRUE(rotated.ok()) << rotated.status();
+  EXPECT_TRUE(rotated->copies[0].empty());
+  EXPECT_TRUE(rotated->copies[2].empty());
+  ASSERT_EQ(rotated->copies[1].size(), 2);
+  EXPECT_EQ(rotated->copies[1][0].source.opaque(), &send[1][2]);
+  EXPECT_EQ(rotated->copies[1][0].destination.opaque(), &recv[2][1]);
+  EXPECT_EQ(rotated->copies[1][1].destination.opaque(), &recv[0][1]);
+  EXPECT_EQ(rotated->before[0], &before[0]);
+  EXPECT_EQ(rotated->after[2], &after[2]);
 
-  participants[1].by_receiver[1] = first;
-  EXPECT_EQ(ValidateAllToAllPeerExchange(participants).code(),
+  const auto straight = BuildAllToAllPeerSchedule(arrivals, false);
+  ASSERT_TRUE(straight.ok()) << straight.status();
+  EXPECT_EQ(straight->copies[1][0].destination.opaque(), &recv[0][1]);
+  one.by_receiver[2] = Address{};
+  EXPECT_EQ(BuildAllToAllPeerSchedule(arrivals, false).status().code(),
             absl::StatusCode::kInvalidArgument);
-  participants[0].by_sender[0] = Address(nullptr, sizeof(int));
-  EXPECT_EQ(ValidateAllToAllPeerExchange(participants).code(),
-            absl::StatusCode::kInvalidArgument);
-  participants[0].by_sender[0] = second;
-  EXPECT_TRUE(ValidateAllToAllPeerExchange(participants).ok());
+}
+
+TEST(AllToAllPeerScheduleTest, RejectsInvalidParticipantMetadata) {
+  using Address = stream_executor::DeviceAddressBase;
+  stream_executor::Event before[2], after[2];
+  AllToAllPeerDestinations zero{
+      0, {Address{}, Address{}}, &before[0], &after[0], {Address{}, Address{}}};
+  AllToAllPeerDestinations one{
+      1, {Address{}, Address{}}, &before[1], &after[1], {Address{}, Address{}}};
+  const AllToAllPeerDestinations* arrivals[] = {&one, &zero};
+  ASSERT_TRUE(BuildAllToAllPeerSchedule(arrivals, true).ok());
+  one.receiver = 0;
+  EXPECT_FALSE(BuildAllToAllPeerSchedule(arrivals, true).ok());
+  one.receiver = 1;
+  one.by_sender.pop_back();
+  EXPECT_FALSE(BuildAllToAllPeerSchedule(arrivals, true).ok());
+  one.by_sender.emplace_back();
+  one.after = one.before;
+  EXPECT_FALSE(BuildAllToAllPeerSchedule(arrivals, true).ok());
+  arrivals[0] = nullptr;
+  EXPECT_FALSE(BuildAllToAllPeerSchedule(arrivals, true).ok());
 }
 
 }  // namespace

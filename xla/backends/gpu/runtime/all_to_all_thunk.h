@@ -40,6 +40,8 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
+struct AllToAllPeerSchedule;
+
 struct AllToAllConfig {
   CollectiveConfig config;
   bool has_split_dimension;
@@ -91,15 +93,11 @@ class AllToAllThunk : public CollectiveThunk {
 
  private:
   struct DeviceState {
-    // One destination slice per destination rank, indexed by communicator rank.
-    std::vector<se::DeviceAddressBase> receive_pointer_map;
-    std::vector<se::DeviceAddressBase> send_slices;
-    // Distinct events prevent a later phase from re-recording an event
-    // before another rank has enqueued its wait for the earlier phase.
+    std::shared_ptr<const AllToAllPeerSchedule> schedule;
+    // Keep the two phases separate so a later record cannot replace an
+    // event before another device has enqueued its earlier wait.
     std::unique_ptr<se::Event> before;
     std::unique_ptr<se::Event> after;
-    std::vector<se::Event*> peer_before;
-    std::vector<se::Event*> peer_after;
   };
 
   const AllToAllConfig config_;
